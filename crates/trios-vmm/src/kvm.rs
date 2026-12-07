@@ -262,6 +262,11 @@ impl Vm {
         unsafe { std::slice::from_raw_parts(self.ram_ptr, self.ram_len) }
     }
 
+    pub fn ram_slice_mut(&mut self) -> &mut [u8] {
+        assert!(!self.ram_ptr.is_null());
+        unsafe { std::slice::from_raw_parts_mut(self.ram_ptr, self.ram_len) }
+    }
+
     /// Creates KVM's in-kernel 8259 PIC + IOAPIC + Local APIC + 8254 PIT for real hardware timer IRQs!
     pub fn enable_irqchip_and_pit(&self) -> io::Result<()> {
         let rc = unsafe { ioctl(self.file.as_raw_fd(), KVM_CREATE_IRQCHIP, 0) };

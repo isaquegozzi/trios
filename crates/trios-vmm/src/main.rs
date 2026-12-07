@@ -1,7 +1,11 @@
+mod disk;
+mod gui;
 mod kvm;
 mod png;
 mod tty;
 
+use disk::VirtualDisk;
+use gui::LiveWindow;
 use kvm::{
     Kvm, KvmRegs, KvmSegment, KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR,
     KVM_EXIT_IO, KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT, KVM_EXIT_SHUTDOWN,
@@ -11,11 +15,13 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 use trios_formats::boot::{
     BootInfo, ExtBinaryDesc, BOOT_FLAG_DEMO_EXIT, BOOT_FLAG_SKIP_SHOWCASE, BOOT_INFO_PHYS_ADDR,
-    EXT_BIN_STAGING_BASE, EXT_BIN_STAGING_LIMIT, FB_FLUSH_PORT, FB_HEIGHT, FB_PHYS_ADDR, FB_WIDTH,
-    FRAME_ALLOC_START, GUEST_RAM_SIZE, MAX_EXT_BINS,
+    DISK_CMD_PHYS_ADDR, DISK_DMA_BUF_PHYS_ADDR, DISK_DOORBELL_PORT, EXT_BIN_STAGING_BASE,
+    EXT_BIN_STAGING_LIMIT, FB_FLUSH_PORT, FB_HEIGHT, FB_PHYS_ADDR, FB_WIDTH, FRAME_ALLOC_START,
+    GUEST_RAM_SIZE, MAX_EXT_BINS,
 };
 use trios_formats::elf64;
 use tty::{RawTerminalGuard, SerialInput};
@@ -134,12 +140,18 @@ fn default_screenshot_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../output/trios_desktop.png")
 }
 
+fn default_disk_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../output/trios_disk.img")
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut demo_mode = false;
     let mut skip_showcase = false;
+    let mut enable_gui = false;
     let mut kernel_path = default_kernel_path();
     let mut screenshot_path = default_screenshot_path();
+    let mut disk_path = default_disk_path();
     let mut exec_paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
@@ -147,6 +159,7 @@ fn main() {
         match args[i].as_str() {
             "--demo" => demo_mode = true,
             "--only-exec" => skip_showcase = true,
+            "--gui" => enable_gui = true,
             "--exec" => {
                 i += 1;
                 if i < args.len() {
@@ -154,6 +167,12 @@ fn main() {
                 } else {
                     eprintln!("Erro: --exec requer um caminho de arquivo");
                     process::exit(1);
+                }
+            }
+            "--disk" => {
+                i += 1;
+                if i < args.len() {
+                    disk_path = PathBuf::from(&args[i]);
                 }
             }
             "--screenshot" => {
@@ -169,12 +188,14 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("TriOS v0.3 KVM Hypervisor (IRQCHIP + PIT2 + 800x500 ARGB Framebuffer)");
-                println!("Uso: trios-vmm [--demo] [--exec <binario>]... [--only-exec] [--screenshot <png>]");
+                println!("TriOS v0.4 KVM Hypervisor (IRQCHIP + PIT2 + TriDisk DMA + SDL3 Live GUI)");
+                println!("Uso: trios-vmm [--demo] [--gui] [--disk <img_path>] [--exec <bin>]... [--only-exec]");
                 println!("  --demo             Executa a demo preemptiva / --exec e encerra");
+                println!("  --gui              Abre janela nativa SDL3 ao vivo exibindo o compositor 800x500");
+                println!("  --disk <img_path>  Disco virtual persistente TriFS (padrao: output/trios_disk.img)");
                 println!("  --exec <path>      Carrega um binario ELF64 / PE32+ / Mach-O do host");
                 println!("  --only-exec        Pula a demo interna e executa apenas os binarios de --exec");
-                println!("  --screenshot <png> Caminho do PNG exportado pelo compositor (padrao: output/trios_desktop.png)");
+                println!("  --screenshot <png> Caminho do PNG exportado (padrao: output/trios_desktop.png)");
                 return;
             }
             other => {
@@ -203,6 +224,23 @@ fn main() {
         process::exit(1);
     });
 
+    let mut vdisk = VirtualDisk::open_or_create(&disk_path).unwrap_or_else(|e| {
+        eprintln!("[VMM] Falha ao abrir disco {}: {e}", disk_path.display());
+        process::exit(1);
+    });
+
+    let gui_window = if enable_gui {
+        match LiveWindow::open(FB_WIDTH, FB_HEIGHT, "TriOS v0.4 — Polyglot Bare-Metal Desktop") {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!("[TriOS-VMM] Aviso --gui: {e} (continuando headless)");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let boot_start = Instant::now();
     let kvm = Kvm::open().unwrap_or_else(|e| {
         eprintln!("[VMM] Falha ao abrir /dev/kvm: {e}");
@@ -228,7 +266,7 @@ fn main() {
         }
     }
 
-    // 2. Stage external binaries (--exec) into 0x0080_0000..0x00C0_0000 & populate BootInfo
+    // 2. Stage external binaries (--exec) & populate BootInfo
     let mut boot_info = BootInfo::empty();
     boot_info.total_ram = GUEST_RAM_SIZE;
     boot_info.frame_alloc_start = FRAME_ALLOC_START;
@@ -238,6 +276,9 @@ fn main() {
     boot_info.fb_height = FB_HEIGHT;
     boot_info.fb_stride = FB_WIDTH;
     boot_info.timer_hz = 250;
+    boot_info.disk_cmd_phys = DISK_CMD_PHYS_ADDR;
+    boot_info.disk_dma_phys = DISK_DMA_BUF_PHYS_ADDR;
+    boot_info.disk_sectors = vdisk.sectors();
     if demo_mode {
         boot_info.flags |= BOOT_FLAG_DEMO_EXIT;
     }
@@ -293,8 +334,11 @@ fn main() {
         .expect("Failed to configure x86_64 Long Mode on vCPU");
 
     eprintln!(
-        "\x1b[2m[TriOS-VMM] KVM/AMD-V + IRQCHIP + PIT2 | RAM=64MiB | FB={}x{} | ExtBins={}\x1b[0m",
-        FB_WIDTH, FB_HEIGHT, boot_info.ext_bin_count
+        "\x1b[2m[TriOS-VMM] KVM/AMD-V + IRQCHIP + PIT2 + TriDisk({}) | FB={}x{} | GUI={}\x1b[0m",
+        disk_path.display(),
+        FB_WIDTH,
+        FB_HEIGHT,
+        if gui_window.is_some() { "SDL3" } else { "off" }
     );
 
     let _tty_guard = if !demo_mode {
@@ -306,6 +350,14 @@ fn main() {
     let mut stdout = io::stdout();
 
     loop {
+        if let Some(ref win) = gui_window {
+            if win.poll_should_quit() {
+                drop(_tty_guard);
+                eprintln!("\x1b[2m[TriOS-VMM] Janela SDL3 fechada pelo usuario.\x1b[0m");
+                process::exit(0);
+            }
+        }
+
         let exit_reason = match vcpu.run() {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -336,11 +388,18 @@ fn main() {
                     }
                     (0x3F9..=0x3FF, KVM_EXIT_IO_IN) => data[0] = 0,
                     (0x3F9..=0x3FF, KVM_EXIT_IO_OUT) => {}
-                    // Framebuffer flush hypercall (port 0xF5) -> export 800x500 ARGB PNG!
+                    // TriDisk DMA doorbell (port 0xF6)
+                    (p, KVM_EXIT_IO_OUT) if p == DISK_DOORBELL_PORT => {
+                        vdisk.handle_doorbell(vm.ram_slice_mut());
+                    }
+                    // Framebuffer flush hypercall (port 0xF5) -> export PNG + present live SDL3 window!
                     (p, KVM_EXIT_IO_OUT) if p == FB_FLUSH_PORT => {
                         let fb_start = FB_PHYS_ADDR as usize;
                         let fb_len = (FB_WIDTH as usize) * (FB_HEIGHT as usize) * 4;
                         let fb_bytes = &vm.ram_slice()[fb_start..fb_start + fb_len];
+                        if let Some(ref win) = gui_window {
+                            win.present(fb_bytes);
+                        }
                         match png::write_argb_png(&screenshot_path, FB_WIDTH, FB_HEIGHT, fb_bytes) {
                             Ok(()) => {
                                 let _ = stdout.flush();
@@ -364,6 +423,15 @@ fn main() {
                             "\x1b[2m[TriOS-VMM] VM encerrada (exit_code={code}) em {:.2} ms.\x1b[0m",
                             elapsed.as_secs_f64() * 1000.0
                         );
+                        // In --demo --gui mode, keep the rendered desktop window open until closed or Esc!
+                        if let Some(ref win) = gui_window {
+                            if demo_mode {
+                                eprintln!("[TriOS-VMM] Janela GUI ativa — pressione Esc ou feche a janela para sair.");
+                                while !win.poll_should_quit() {
+                                    thread::sleep(Duration::from_millis(16));
+                                }
+                            }
+                        }
                         process::exit(code as i32);
                     }
                     (_, KVM_EXIT_IO_IN) => data.fill(0xFF),

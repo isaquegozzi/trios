@@ -1,4 +1,5 @@
 pub mod compositor;
+pub mod disk;
 pub mod font;
 pub mod memory;
 pub mod vfs;
@@ -57,6 +58,7 @@ pub enum ObjectKind {
     ConsoleOut,
     IpcBus,
     VfsFile { file_id: u8, offset: usize },
+    DiskFile { slot: u8, offset: usize, append: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -244,6 +246,23 @@ impl Process {
                 self.handles[fd] = Some(CapabilityHandle {
                     object: ObjectKind::VfsFile { file_id, offset: 0 },
                     rights: Rights(Rights::READ),
+                });
+                return Some(fd as u64);
+            }
+        }
+        None
+    }
+
+    pub fn alloc_disk_handle(&mut self, slot: u8, append: bool) -> Option<u64> {
+        for fd in 4..MAX_HANDLES {
+            if self.handles[fd].is_none() {
+                self.handles[fd] = Some(CapabilityHandle {
+                    object: ObjectKind::DiskFile {
+                        slot,
+                        offset: 0,
+                        append,
+                    },
+                    rights: Rights(Rights::READ | Rights::WRITE),
                 });
                 return Some(fd as u64);
             }
@@ -479,6 +498,21 @@ pub fn core_write(handle: u64, data: &[u8]) -> Result<usize, CoreError> {
                 }
                 Ok(n)
             }
+            ObjectKind::DiskFile {
+                slot: file_slot,
+                offset,
+                append,
+            } => {
+                let n = disk::write_file(file_slot, offset, append, data);
+                if let Some(ref mut h) = k.procs[slot].handles[idx] {
+                    h.object = ObjectKind::DiskFile {
+                        slot: file_slot,
+                        offset: offset + n,
+                        append,
+                    };
+                }
+                Ok(n)
+            }
             ObjectKind::ConsoleIn | ObjectKind::VfsFile { .. } => Err(CoreError::PermissionDenied),
         }
     })
@@ -515,6 +549,21 @@ pub fn core_read(handle: u64, dst: &mut [u8], allow_block: bool) -> Result<usize
                 }
                 Ok(n)
             }
+            ObjectKind::DiskFile {
+                slot: file_slot,
+                offset,
+                append,
+            } => {
+                let n = disk::read_file(file_slot, offset, dst);
+                if let Some(ref mut h) = k.procs[slot].handles[idx] {
+                    h.object = ObjectKind::DiskFile {
+                        slot: file_slot,
+                        offset: offset + n,
+                        append,
+                    };
+                }
+                Ok(n)
+            }
             ObjectKind::ConsoleIn => {
                 if dst.is_empty() {
                     return Ok(0);
@@ -527,7 +576,27 @@ pub fn core_read(handle: u64, dst: &mut [u8], allow_block: bool) -> Result<usize
     })
 }
 
-pub fn core_open_vfs(path: &str) -> Result<u64, CoreError> {
+pub fn core_open_file(
+    path: &str,
+    create: bool,
+    truncate: bool,
+    append: bool,
+) -> Result<u64, CoreError> {
+    if let Some(disk_name) = disk::normalize_disk_path(path) {
+        let owner = with_kernel(|k| {
+            k.active_slot
+                .map(|s| disk::owner_code(k.procs[s].personality))
+                .unwrap_or(0)
+        });
+        let file_slot =
+            disk::open_file(disk_name, create, truncate, owner).ok_or(CoreError::NotFound)?;
+        return with_kernel(|k| {
+            let slot = k.active_slot.ok_or(CoreError::BadHandle)?;
+            k.procs[slot]
+                .alloc_disk_handle(file_slot, append)
+                .ok_or(CoreError::NoMemory)
+        });
+    }
     let entry = vfs::lookup(path).ok_or(CoreError::NotFound)?;
     with_kernel(|k| {
         let slot = k.active_slot.ok_or(CoreError::BadHandle)?;

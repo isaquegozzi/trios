@@ -1,12 +1,13 @@
 //! Linux x86_64 OS Personality (System V ABI: rax=nr, args: rdi, rsi, rdx, r10, r8, r9).
 
 use crate::arch::{serial, syscall};
-use crate::core_os::{core_open_vfs, core_read, core_write, with_kernel, CoreError, SyscallAction};
+use crate::core_os::{core_open_file, core_read, core_write, disk, with_kernel, CoreError, SyscallAction};
 use crate::kprintln;
 use crate::personality::{read_user_cstr, user_slice, user_slice_mut};
 
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
 const SYS_MMAP: u64 = 9;
 const SYS_MUNMAP: u64 = 11;
@@ -20,7 +21,12 @@ const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
+const SYS_UNLINKAT: u64 = 263;
 const SYS_GETRANDOM: u64 = 318;
+
+const LINUX_O_CREAT: u64 = 0x0040;
+const LINUX_O_TRUNC: u64 = 0x0200;
+const LINUX_O_APPEND: u64 = 0x0400;
 
 const ARCH_SET_FS: u64 = 0x1002;
 
@@ -160,14 +166,21 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
             set_ret(total as u64);
             SyscallAction::Continue
         }
-        SYS_OPENAT => {
-            let path_ptr = frame.rsi;
+        SYS_OPEN | SYS_OPENAT => {
+            let (path_ptr, flags) = if nr == SYS_OPEN {
+                (frame.rdi, frame.rsi)
+            } else {
+                (frame.rsi, frame.rdx)
+            };
             let mut path_buf = [0u8; 128];
             let Some(path) = (unsafe { read_user_cstr(path_ptr, &mut path_buf) }) else {
                 set_ret(EFAULT);
                 return SyscallAction::Continue;
             };
-            let res = match core_open_vfs(path) {
+            let create = (flags & LINUX_O_CREAT) != 0;
+            let trunc = (flags & LINUX_O_TRUNC) != 0;
+            let append = (flags & LINUX_O_APPEND) != 0;
+            let res = match core_open_file(path, create, trunc, append) {
                 Ok(fd) => fd,
                 Err(CoreError::NotFound) => ENOENT,
                 Err(_) => ENOMEM,
@@ -175,12 +188,23 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
             if trace {
                 serial::ensure_newline();
                 kprintln!(
-                    "  \x1b[2m[ABI/Linux  ] syscall #257 sys_openat(\"{}\") -> {}\x1b[0m",
-                    path,
-                    res as i64
+                    "  \x1b[2m[ABI/Linux  ] syscall #{:<3} sys_open(\"{}\", flags={:#x}) -> {}\x1b[0m",
+                    nr, path, flags, res as i64
                 );
             }
             set_ret(res);
+            SyscallAction::Continue
+        }
+        SYS_UNLINKAT => {
+            let mut path_buf = [0u8; 128];
+            let Some(path) = (unsafe { read_user_cstr(frame.rsi, &mut path_buf) }) else {
+                set_ret(EFAULT);
+                return SyscallAction::Continue;
+            };
+            let ok = disk::normalize_disk_path(path)
+                .map(disk::delete_file)
+                .unwrap_or(false);
+            set_ret(if ok { 0 } else { ENOENT });
             SyscallAction::Continue
         }
         SYS_CLOSE => {
@@ -255,7 +279,7 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
             };
             copy_cstr_field(&mut uts.sysname, "TriOS");
             copy_cstr_field(&mut uts.nodename, "trios-microkernel");
-            copy_cstr_field(&mut uts.release, "0.3.0-polyglot");
+            copy_cstr_field(&mut uts.release, "0.4.0-polyglot");
             copy_cstr_field(&mut uts.version, "#1 Bare-Metal Rust (Linux+WinNT+Darwin)");
             copy_cstr_field(&mut uts.machine, "x86_64");
             copy_cstr_field(&mut uts.domainname, "(none)");
@@ -264,7 +288,7 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
             }
             if trace {
                 serial::ensure_newline();
-                kprintln!("  \x1b[2m[ABI/Linux  ] syscall #63  sys_uname() -> TriOS 0.3.0-polyglot x86_64\x1b[0m");
+                kprintln!("  \x1b[2m[ABI/Linux  ] syscall #63  sys_uname() -> TriOS 0.4.0-polyglot x86_64\x1b[0m");
             }
             set_ret(0);
             SyscallAction::Continue

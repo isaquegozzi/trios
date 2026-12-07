@@ -141,7 +141,20 @@ void main_c(u64 argc, char **argv) {
         print_line(out);
     }
 
-    // 4. Clean exit via sys_exit_group (#231)
+    // 4. Read persistent cross-OS TriFS file `/disk/shared.log` written by Linux + Windows!
+    i64 dfd = syscall4(257, (u64)-100, (u64)"/disk/shared.log", 0, 0);
+    if (dfd >= 0) {
+        char dbuf[384];
+        i64 dn = syscall3(0, (u64)dfd, (u64)dbuf, sizeof(dbuf) - 1);
+        if (dn > 0) {
+            dbuf[dn] = '\0';
+            print_line("  TriFS /disk/shared.log (persistente entre reboots):\n");
+            print_line(dbuf);
+        }
+        syscall1(3, (u64)dfd);
+    }
+
+    // 5. Clean exit via sys_exit_group (#231)
     syscall1(231, 0);
     for (;;) {}
 }

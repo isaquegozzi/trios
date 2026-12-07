@@ -10,12 +10,12 @@ pub static VFS_FILES: &[VfsEntry] = &[
     VfsEntry {
         id: 0,
         path: "/etc/trios-release",
-        content: b"TriOS 0.3 (Polyglot Preemptive Rust Microkernel)\nPersonalities: Linux/ELF64, WindowsNT/PE32+, Darwin/Mach-O\n",
+        content: b"TriOS 0.4 (Polyglot Preemptive Rust Microkernel + TriFS)\nPersonalities: Linux/ELF64, WindowsNT/PE32+, Darwin/Mach-O\n",
     },
     VfsEntry {
         id: 1,
         path: "/proc/version",
-        content: b"TriOS version 0.3.0-rust (x86_64-unknown-none) [PIT OneShot + Per-PID CR3 + ARGB Compositor]\n",
+        content: b"TriOS version 0.4.0-rust (x86_64-unknown-none) [PIT OneShot + Per-PID CR3 + ARGB + TriFS]\n",
     },
     VfsEntry {
         id: 2,

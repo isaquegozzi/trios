@@ -4,7 +4,7 @@
 //!   - Class 2 (0x0200_0000): XNU BSD Syscalls
 
 use crate::arch::serial;
-use crate::core_os::{core_open_vfs, core_read, core_write, with_kernel, CoreError, SyscallAction};
+use crate::core_os::{core_open_file, core_read, core_write, with_kernel, CoreError, SyscallAction};
 use crate::kprintln;
 use crate::personality::{read_user_cstr, user_slice, user_slice_mut};
 
@@ -129,11 +129,23 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
                 set_ret(EFAULT);
                 return SyscallAction::Continue;
             };
-            let res = match core_open_vfs(path) {
+            let flags = frame.rsi;
+            // Darwin/macOS open() flags: O_APPEND=0x0008, O_CREAT=0x0200, O_TRUNC=0x0400
+            let create = (flags & 0x0200) != 0;
+            let trunc = (flags & 0x0400) != 0;
+            let append = (flags & 0x0008) != 0;
+            let res = match core_open_file(path, create, trunc, append) {
                 Ok(fd) => fd,
                 Err(CoreError::NotFound) => ENOENT,
                 Err(_) => ENOMEM,
             };
+            if trace {
+                serial::ensure_newline();
+                kprintln!(
+                    "  \x1b[2m[ABI/Darwin ] BSD 0x2000005  open(\"{}\", flags={:#x}) -> fd={}\x1b[0m",
+                    path, flags, res as i64
+                );
+            }
             set_ret(res);
             SyscallAction::Continue
         }

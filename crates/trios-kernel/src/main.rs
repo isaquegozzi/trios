@@ -10,7 +10,7 @@ mod shell;
 
 use arch::{gdt, idt, paging, pic_pit, power, serial, syscall};
 use core::panic::PanicInfo;
-use core_os::{compositor, memory};
+use core_os::{compositor, disk, memory};
 use trios_formats::boot::{
     BootInfo, BOOT_FLAG_DEMO_EXIT, BOOT_FLAG_SKIP_SHOWCASE, BOOT_INFO_MAGIC, FRAME_ALLOC_START,
     GUEST_RAM_SIZE,
@@ -67,18 +67,20 @@ pub extern "C" fn _start(boot_info_phys: u64) -> ! {
         GUEST_RAM_SIZE
     };
     memory::init(alloc_start, alloc_end);
+    disk::init(boot.disk_cmd_phys, boot.disk_dma_phys, boot.disk_sectors);
     compositor::init(boot.fb_phys, boot.fb_width, boot.fb_height, boot.fb_stride, boot.timer_hz);
     initfs::register_external(&boot);
     let (_, total_frames) = memory::stats();
+    let (disk_ok, boot_cnt, disk_secs, _, _, disk_files, disk_fresh) = disk::stats();
 
     kprintln!();
     kprintln!("\x1b[1;36m  ______     _  ____  _____ \x1b[0m");
-    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.3\x1b[0m — Polyglot Preemptive Microkernel + Compositor");
-    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  PIT {}Hz IRQ0 · CR3 por Processo · W^X/NX · ARGB 800x500", boot.timer_hz);
+    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.4\x1b[0m — Polyglot Preemptive Microkernel + TriFS Disk");
+    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  PIT OneShot 6ms · CR3 por PID · ARGB 800x500 · DMA Disk");
     kprintln!("\x1b[1;36m / / / /  / // /_/ /___/ /  \x1b[0m  Mundos: \x1b[32mLinux @0x400000\x1b[0m + \x1b[36mWinNT @0x140000000\x1b[0m + \x1b[35mmacOS @0x100000000\x1b[0m");
     kprintln!("\x1b[1;36m/_/ /_/  /_/ \\____//____/   \x1b[0m");
     kprintln!();
-    kprintln!("[BOOT] GDT + TSS + IDT + 8259 PIC + 8254 PIT ({} Hz) + SYSCALL/SYSRET + NXE ativos", boot.timer_hz);
+    kprintln!("[BOOT] GDT + TSS + IDT + 8259 PIC + 8254 PIT OneShot (6ms) + SYSCALL/SYSRET + NXE ativos");
     kprintln!(
         "[BOOT] HHDM 0xFFFF800000000000 | Framebuffer {}x{} ARGB @ {:#x} | Pool: {} MiB livres",
         boot.fb_width,
@@ -86,6 +88,16 @@ pub extern "C" fn _start(boot_info_phys: u64) -> ! {
         boot.fb_phys,
         (total_frames * 4) / 1024
     );
+    if disk_ok {
+        kprintln!(
+            "[BOOT] TriDisk DMA: {} KiB ({} setores) | TriFS Boot #{} ({}, {} arquivo(s) no disco)",
+            (disk_secs * 512) / 1024,
+            disk_secs,
+            boot_cnt,
+            if disk_fresh { "formatado agora" } else { "persistente entre reboots!" },
+            disk_files
+        );
+    }
     if initfs::external_count() > 0 {
         kprintln!(
             "[BOOT] BootInfo: {} binario(s) externo(s) carregado(s) do host via --exec",

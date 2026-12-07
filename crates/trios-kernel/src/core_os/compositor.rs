@@ -4,7 +4,7 @@
 
 use crate::arch::outb;
 use crate::arch::paging::phys_to_virt;
-use crate::core_os::{font, memory, PersonalityKind};
+use crate::core_os::{disk, font, memory, PersonalityKind};
 use core::fmt::{self, Write};
 use trios_formats::boot::FB_FLUSH_PORT;
 
@@ -456,14 +456,16 @@ pub fn render_and_flush() {
     // 2. Top System Bar (h = 28)
     fb.fill_rect(0, 0, w, 28, 0xFF0B_0F19);
     fb.fill_rect(0, 27, w, 1, 0xFF27_324A);
-    fb.draw_str(14, 10, "TriOS v0.3", 0xFF38_BDF8);
-    fb.draw_str(104, 10, "| Polyglot Bare-Metal Compositor", 0xFF94_A3B8);
+    fb.draw_str(14, 10, "TriOS v0.4", 0xFF38_BDF8);
+    fb.draw_str(104, 10, "| Polyglot OS + TriFS Disk", 0xFF94_A3B8);
 
     let (used_frames, total_frames) = memory::stats();
+    let (_, boot_cnt, _, sec_r, sec_w, disk_files, _) = disk::stats();
     let mut top_right = BufFmt::new();
     let _ = write!(
         top_right,
-        "PIT 6ms | Preempts:{} | Free:{}MiB",
+        "Boot #{} | Preempts:{} | Free:{}MiB",
+        boot_cnt,
         preempts,
         ((total_frames.saturating_sub(used_frames)) * 4) / 1024
     );
@@ -545,13 +547,19 @@ pub fn render_and_flush() {
     );
     fb.draw_str(kx, ky + 98, lmem.as_str(), 0xFF4A_DE80);
 
+    let mut ldisk = BufFmt::new();
+    let _ = write!(
+        ldisk,
+        "Disk : TriFS Boot#{} | {}f (R:{}/W:{})",
+        boot_cnt, disk_files, sec_r, sec_w
+    );
+    fb.draw_str(kx, ky + 114, ldisk.as_str(), 0xFF38_BDF8);
+
     if ext_ran {
         let mut lext = BufFmt::new();
         let ename = core::str::from_utf8(&ext_name[..ext_len]).unwrap_or("ext");
         let _ = write!(lext, "Exec : --exec {} (Ring 3 OK)", ename);
-        fb.draw_str(kx, ky + 116, lext.as_str(), 0xFFC0_84FC);
-    } else {
-        fb.draw_str(kx, ky + 116, "VFS  : /etc/trios-release, /proc/ver", 0xFF94_A3B8);
+        fb.draw_str(kx, ky + 128, lext.as_str(), 0xFFC0_84FC);
     }
 
     // Kernel Monitor footer

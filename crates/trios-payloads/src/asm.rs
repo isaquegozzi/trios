@@ -123,6 +123,24 @@ impl Asm {
         self.code.extend_from_slice(&[0x0F, 0x05]);
     }
 
+    /// Emit `js rel32` (jump if sign/negative) and return patch offset.
+    pub fn js_placeholder(&mut self) -> usize {
+        self.code.push(0x0F);
+        self.code.push(0x88);
+        let patch_off = self.code.len();
+        self.code.extend_from_slice(&0i32.to_le_bytes());
+        patch_off
+    }
+
+    /// Emit `jnz rel32` and return patch offset.
+    pub fn jnz_placeholder(&mut self) -> usize {
+        self.code.push(0x0F);
+        self.code.push(0x85);
+        let patch_off = self.code.len();
+        self.code.extend_from_slice(&0i32.to_le_bytes());
+        patch_off
+    }
+
     /// Emits a CPU-bound busy loop using `rcx` (counter) and `r11` (live accumulator)
     /// with ZERO `yield` syscalls — proves hardware PIT timer IRQ preemption saves/restores
     /// all 15 GPRs (including `rcx` and `r11`) across CR3 context switches!
