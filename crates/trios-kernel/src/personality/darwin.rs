@@ -4,7 +4,10 @@
 //!   - Class 2 (0x0200_0000): XNU BSD Syscalls
 
 use crate::arch::serial;
-use crate::core_os::{core_open_file, core_read, core_write, with_kernel, CoreError, SyscallAction};
+use crate::core_os::{
+    compositor, core_open_file, core_read, core_write, with_kernel, CoreError, PersonalityKind,
+    SyscallAction,
+};
 use crate::kprintln;
 use crate::personality::{read_user_cstr, user_slice, user_slice_mut};
 
@@ -14,6 +17,10 @@ const SYSCALL_CLASS_UNIX: u64 = 2;
 const MACH_REPLY_PORT: u64 = 26;
 const MACH_TASK_SELF_TRAP: u64 = 28;
 const MACH_SWTCH_PRI: u64 = 59;
+// Quartz / CoreGraphics Mach traps on TriOS Darwin personality
+const MACH_QUARTZ_CLEAR: u64 = 0x50;
+const MACH_QUARTZ_RECT: u64 = 0x51;
+const MACH_QUARTZ_PRESENT: u64 = 0x52;
 
 const BSD_EXIT: u64 = 1;
 const BSD_READ: u64 = 3;
@@ -64,6 +71,33 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
                 serial::ensure_newline();
                 kprintln!("  \x1b[2m[ABI/Darwin ] Mach trap #59  swtch_pri() -> cedendo CPU\x1b[0m");
             }
+            set_ret(0);
+            SyscallAction::Yield
+        }
+        (SYSCALL_CLASS_MACH, MACH_QUARTZ_CLEAR) => {
+            let pid = with_kernel(|k| k.procs[slot].pid);
+            compositor::gfx_clear(PersonalityKind::Darwin, pid, frame.rdi as u32);
+            set_ret(0);
+            SyscallAction::Continue
+        }
+        (SYSCALL_CLASS_MACH, MACH_QUARTZ_RECT) => {
+            let pid = with_kernel(|k| k.procs[slot].pid);
+            let Some(raw) = (unsafe { user_slice(frame.rdi, 20) }) else {
+                set_ret(EFAULT);
+                return SyscallAction::Continue;
+            };
+            let x = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let y = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+            let w = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            let h = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+            let col = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+            compositor::gfx_fill_rect(PersonalityKind::Darwin, pid, x, y, w, h, col);
+            set_ret(0);
+            SyscallAction::Continue
+        }
+        (SYSCALL_CLASS_MACH, MACH_QUARTZ_PRESENT) => {
+            let pid = with_kernel(|k| k.procs[slot].pid);
+            compositor::gfx_present(PersonalityKind::Darwin, pid);
             set_ret(0);
             SyscallAction::Yield
         }

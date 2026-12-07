@@ -12,6 +12,8 @@ const RTLD_LAZY: c_int = 1;
 const SDL_INIT_VIDEO: u32 = 0x20;
 const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
 const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
+const SDL_WINDOW_RESIZABLE: u64 = 0x20;
+const SDL_LOGICAL_PRESENTATION_LETTERBOX: c_int = 2;
 
 const SDL_EVENT_QUIT: u32 = 0x100;
 const SDL_EVENT_KEY_DOWN: u32 = 0x300;
@@ -41,6 +43,9 @@ type FnRenderPresent = unsafe extern "C" fn(*mut c_void) -> bool;
 type FnPollEvent = unsafe extern "C" fn(*mut u8) -> bool;
 type FnStartTextInput = unsafe extern "C" fn(*mut c_void) -> bool;
 type FnHideCursor = unsafe extern "C" fn() -> bool;
+type FnSetRenderVSync = unsafe extern "C" fn(*mut c_void, c_int) -> bool;
+type FnSetLogicalPres = unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int) -> bool;
+type FnConvertEventCoords = unsafe extern "C" fn(*mut c_void, *mut u8) -> bool;
 type FnDestroy = unsafe extern "C" fn(*mut c_void);
 type FnQuit = unsafe extern "C" fn();
 
@@ -64,6 +69,7 @@ pub struct LiveWindow {
     render_texture: FnRenderTexture,
     render_present: FnRenderPresent,
     poll_event: FnPollEvent,
+    convert_event_coords: Option<FnConvertEventCoords>,
     destroy_texture: FnDestroy,
     destroy_renderer: FnDestroy,
     destroy_window: FnDestroy,
@@ -90,6 +96,11 @@ impl LiveWindow {
             let poll_event: FnPollEvent = load_sym(lib, "SDL_PollEvent")?;
             let start_text_input: Result<FnStartTextInput, _> = load_sym(lib, "SDL_StartTextInput");
             let hide_cursor: Result<FnHideCursor, _> = load_sym(lib, "SDL_HideCursor");
+            let set_vsync: Result<FnSetRenderVSync, _> = load_sym(lib, "SDL_SetRenderVSync");
+            let set_logical: Result<FnSetLogicalPres, _> =
+                load_sym(lib, "SDL_SetRenderLogicalPresentation");
+            let convert_event_coords: Option<FnConvertEventCoords> =
+                load_sym(lib, "SDL_ConvertEventToRenderCoordinates").ok();
             let destroy_texture: FnDestroy = load_sym(lib, "SDL_DestroyTexture")?;
             let destroy_renderer: FnDestroy = load_sym(lib, "SDL_DestroyRenderer")?;
             let destroy_window: FnDestroy = load_sym(lib, "SDL_DestroyWindow")?;
@@ -101,7 +112,12 @@ impl LiveWindow {
             }
 
             let ctitle = CString::new(title).unwrap();
-            let window = create_window(ctitle.as_ptr(), width as c_int, height as c_int, 0);
+            let window = create_window(
+                ctitle.as_ptr(),
+                width as c_int,
+                height as c_int,
+                SDL_WINDOW_RESIZABLE,
+            );
             if window.is_null() {
                 quit();
                 dlclose(lib);
@@ -114,6 +130,19 @@ impl LiveWindow {
                 quit();
                 dlclose(lib);
                 return Err("SDL_CreateRenderer falhou".into());
+            }
+
+            // Prevent Wayland VSync frame-callback stalls under Hyprland tiling & keep exact 800x500 mapping!
+            if let Ok(f) = set_vsync {
+                let _ = f(renderer, 0);
+            }
+            if let Ok(f) = set_logical {
+                let _ = f(
+                    renderer,
+                    width as c_int,
+                    height as c_int,
+                    SDL_LOGICAL_PRESENTATION_LETTERBOX,
+                );
             }
 
             let texture = create_texture(
@@ -149,6 +178,7 @@ impl LiveWindow {
                 render_texture,
                 render_present,
                 poll_event,
+                convert_event_coords,
                 destroy_texture,
                 destroy_renderer,
                 destroy_window,
@@ -179,6 +209,9 @@ impl LiveWindow {
 
         unsafe {
             while (self.poll_event)(ev.as_mut_ptr()) {
+                if let Some(conv) = self.convert_event_coords {
+                    let _ = conv(self.renderer, ev.as_mut_ptr());
+                }
                 let ev_type = u32::from_le_bytes([ev[0], ev[1], ev[2], ev[3]]);
                 match ev_type {
                     SDL_EVENT_QUIT => return true,

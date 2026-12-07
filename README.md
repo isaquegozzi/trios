@@ -3,16 +3,16 @@
 [![Rust](https://img.shields.io/badge/Rust-no__std%20%2B%20x86__64-orange?logo=rust)](https://www.rust-lang.org/)
 [![Dependencies](https://img.shields.io/badge/External%20Crates-0-brightgreen)](#estrutura-do-projeto)
 [![Hypervisor](https://img.shields.io/badge/Hypervisor-%2Fdev%2Fkvm%20(AMD--V%20%2F%20VT--x)-blue)](#como-rodar)
-[![Version](https://img.shields.io/badge/Version-v0.5-informational)](#escopo-atual-e-roadmap)
+[![Version](https://img.shields.io/badge/Version-v0.6-informational)](#escopo-atual-e-roadmap)
 [![License](https://img.shields.io/badge/License-MIT-lightgrey)](./LICENSE)
 
-**Microkernel poliglota preemptivo bare-metal em Rust (`x86_64-unknown-none`) + hypervisor `/dev/kvm` próprio + disco persistente `TriFS` + desktop gráfico interativo `800×500` ARGB (mouse, janelas arrastáveis, Z-order e teclado ao vivo via `--gui`) — zero dependências externas.**
+**Microkernel poliglota preemptivo bare-metal em Rust (`x86_64-unknown-none`) + hypervisor `/dev/kvm` próprio + disco persistente `TriFS` + compositor gráfico interativo `800×500` ARGB com apps gráficos nativos em Ring 3 (`--gui`) — zero dependências externas.**
 
-Executa binários reais de **Linux (`ELF64`)**, **Windows (`PE32+`)** e **macOS (`Mach-O 64-bit`)** **concorrentemente** em hardware **Ring 3 (`CPL=3`)**, cada um em sua **`CR3` isolada** e endereço canônico real (`0x0040_0000`, `0x1_4000_0000`, `0x1_0000_0000`), com **preempção real por hardware timer (8254 PIT IRQ 0 → Vetor 32)**, **W^X + NX**, **IPC bloqueante**, **armazenamento persistente compartilhado (`TriDisk` DMA + `TriFS`)** entre reboots, e **carregamento de binários externos (`--exec`)**.
+Executa binários reais de **Linux (`ELF64`)**, **Windows (`PE32+`)** e **macOS (`Mach-O 64-bit`)** **concorrentemente** em hardware **Ring 3 (`CPL=3`)**, cada um em sua **`CR3` isolada** e endereço canônico real (`0x0040_0000`, `0x1_4000_0000`, `0x1_0000_0000`), com **preempção real por hardware timer (8254 PIT IRQ 0 → Vetor 32)**, **W^X + NX**, **IPC bloqueante**, **armazenamento persistente compartilhado (`TriDisk` DMA + `TriFS`)**, **gráficos nativos Ring 3 (`sys_ioctl`, `win32k`, `Mach/Quartz`)** e **carregamento de binários externos (`--exec`)**.
 
-![TriOS v0.5 Interactive Polyglot Desktop](./docs/trios_desktop.png)
+![TriOS v0.6 Native Ring-3 Graphics Polyglot Desktop](./docs/trios_desktop.png)
 
-> *Desktop interativo renderizado pixel a pixel pelo compositor bare-metal do `trios-kernel`: arraste janelas pela barra de título, clique na dock (`ALL`, `LINUX`, `WINNT`, `MACOS`, `FAULT`, `TILE`) para disparar processos Ring 3 ao vivo ou digite comandos do shell direto na janela (`--gui`).*
+> *Apps gráficos nativos em Ring 3 rodando ao vivo no compositor bare-metal do `trios-kernel`: equalizador Linux (`sys_ioctl #16`), radar Fluent Windows (`win32k 0x1002 NtGdiPatBlt`) e ondas Aurora macOS (`Mach/Quartz 0x0100_0051`) — arraste janelas, clique na dock (`ALL`, `GFX`, `LINUX`, `WINNT`, `MACOS`, `FAULT`, `TILE`) ou digite comandos direto na janela (`--gui`).*
 
 ---
 
@@ -26,7 +26,7 @@ flowchart TB
 
     subgraph R0["trios-kernel (Bare-Metal Rust #![no_std] · Ring 0)"]
         HW["Hardware x86_64: GDT/TSS · IDT (#PF + IRQ0 Vetor 32) · 8259 PIC + 8254 PIT OneShot 8ms · HHDM + CR3 · W^X/NX"]
-        CORE["Escalonador Preemptivo · Alocador 4 KiB (48 MiB) · TriFS Persistente · IPC Bloqueante · Compositor Interativo Z-Order"]
+        CORE["Escalonador Preemptivo · Alocador 4 KiB (48 MiB) · TriFS Persistente · IPC · Compositor + Superfícies TriGfx"]
         PL["Linux ABI<br/>SysV x86_64"]
         PW["Windows NT ABI<br/>Win64 + UTF-16LE"]
         PD["macOS Darwin ABI<br/>Mach Traps + XNU BSD"]
@@ -58,13 +58,14 @@ O loader ([loader.rs](./crates/trios-kernel/src/loader.rs)) identifica o formato
 
 | Mundo | Formato & Base Canônica | Syscalls / Traps Traduzidas |
 | :--- | :--- | :--- |
-| **Linux** | `ELF64` (`0x0040_0000`) | `read` (`0`), `write` (`1`), `open` (`2`), `close` (`3`), `mmap` (`9`), `munmap` (`11`), `brk` (`12`), `writev` (`20`), `sched_yield` (`24`), `getpid` (`39`), `exit` (`60`), `uname` (`63`), `arch_prctl` (`158`), `clock_gettime` (`228`), `exit_group` (`231`), `openat` (`257`), `unlinkat` (`263`), `getrandom` (`318`) |
-| **Windows NT** | `PE32+` (`0x1_4000_0000`) | `NtReadFile` (`0x0006`, bloqueante), `NtWriteFile` (`0x0008`, 9 args + `IO_STATUS_BLOCK`), `NtClose` (`0x000F`), `NtAllocateVirtualMemory` (`0x0018`), `NtTerminateProcess` (`0x002C`), `NtYieldExecution` (`0x0046`), `NtCreateFile` (`0x0055`, `OBJECT_ATTRIBUTES` UTF-16LE `\??\C:\disk\...`), `NtDisplayString` (`0x00B2`, `UNICODE_STRING` UTF-16LE) |
-| **macOS / Darwin** | `Mach-O 64-bit` (`0x1_0000_0000`) | Mach (`0x0100_0000`): `mach_reply_port` (`#26`), `task_self_trap` (`#28`), `swtch_pri` (`#59`) · BSD (`0x0200_0000`): `exit` (`1`), `read` (`3`, bloqueante), `write` (`4`), `open` (`5`), `close` (`6`), `getpid` (`20`), `mmap` (`197`) |
+| **Linux** | `ELF64` (`0x0040_0000`) | `read` (`0`), `write` (`1`), `open` (`2`), `close` (`3`), `mmap` (`9`), `munmap` (`11`), `brk` (`12`), **`ioctl` (`16`, `TriGfx`)**, `writev` (`20`), `sched_yield` (`24`), `getpid` (`39`), `exit` (`60`), `uname` (`63`), `arch_prctl` (`158`), `clock_gettime` (`228`), `exit_group` (`231`), `openat` (`257`), `unlinkat` (`263`), `getrandom` (`318`) |
+| **Windows NT** | `PE32+` (`0x1_4000_0000`) | `NtReadFile` (`0x0006`, bloqueante), `NtWriteFile` (`0x0008`, 9 args + `IO_STATUS_BLOCK`), `NtClose` (`0x000F`), `NtAllocateVirtualMemory` (`0x0018`), `NtTerminateProcess` (`0x002C`), `NtYieldExecution` (`0x0046`), `NtCreateFile` (`0x0055`, UTF-16LE `\??\C:\disk\...`), `NtDisplayString` (`0x00B2`), **`win32k` (`0x1001..0x1003`: `NtGdiClearSurface` / `NtGdiPatBlt` / `NtGdiFlush`)** |
+| **macOS / Darwin** | `Mach-O 64-bit` (`0x1_0000_0000`) | Mach (`0x0100_0000`): `mach_reply_port` (`#26`), `task_self_trap` (`#28`), `swtch_pri` (`#59`), **`Quartz/CoreGraphics` (`0x0100_0050..0x0100_0052`)** · BSD (`0x0200_0000`): `exit` (`1`), `read` (`3`, bloqueante), `write` (`4`), `open` (`5`), `close` (`6`), `getpid` (`20`), `mmap` (`197`) |
 
-### Recursos do Desktop Interativo (`--gui`) e Disco Persistente (`TriFS`)
+### Recursos do Desktop Interativo (`--gui`), Gráficos Ring 3 (`TriGfx`) e Disco (`TriFS`)
 
-- **Compositor Bare-Metal + `TriInput` (`0x00E1_2000` / porta `0xF7`):** cursor desenhado pelo kernel, 4 janelas arrastáveis com Z-order real (clique traz para frente), *fast present* 60+ FPS (`0xF5 = 2`), dock clicável (`ALL`, `LINUX`, `WINNT`, `MACOS`, `FAULT`, `TILE`) e prompt `ring0> _` sincronizado entre a janela SDL3 e o terminal.
+- **Gráficos Nativos em Ring 3 (`TriGfx`):** cada janela OS expõe um canvas de pixels `176×52` ARGB (blitted 2× para `352×104` no compositor) controlado por syscalls gráficas nativas de cada mundo — Linux `sys_ioctl #16` (`0x5452_0001..0003`), Windows `win32k` (`0x1001..0x1003`) e macOS `Mach/Quartz` (`0x0100_0050..0052`).
+- **Compositor Bare-Metal + `TriInput` (`0x00E1_2000` / porta `0xF7`):** cursor desenhado pelo kernel, 4 janelas arrastáveis com Z-order real, escalonamento lógico letterbox para janelas redimensionáveis/tiled (Wayland/Hyprland com VSync não-bloqueante), dock clicável (`ALL`, `GFX`, `LINUX`, `WINNT`, `MACOS`, `FAULT`, `TILE`) e prompt `ring0> _` sincronizado entre SDL3 e terminal.
 - **`TriDisk` DMA + `TriFS` (`1 MiB` / `2.048` setores em `output/trios_disk.img`):** Linux (`/disk/shared.log`), macOS (`/disk/shared.log`) e Windows NT (`\??\C:\disk\shared.log` via `NtCreateFile`) compartilham os mesmos arquivos persistentes entre reboots.
 
 ### Mapa de Memória (64 MiB RAM + Paginação 4 Níveis)
@@ -118,7 +119,7 @@ cargo test -p trios-formats --features alloc
 | Comando | Ação |
 | :--- | :--- |
 | `ls` · `inspect [nome]` | Lista e inspeciona headers/segmentos (ELF64 / PE32+ / Mach-O) |
-| `run <nome\|concurrent>` | Executa um binário ou os 3 mundos com preempção PIT |
+| `run <nome\|all\|gfx>` | Executa um binário, os 3 mundos (PIT + IPC) ou os 3 apps gráficos animados em Ring 3 |
 | `disk` · `cat </disk/arq>` | Lista status/arquivos do `TriFS` ou lê arquivo do disco/VFS |
 | `write <arq> <texto>` · `rm <arq>` | Grava (append) ou remove arquivo persistente em `/disk/` |
 | `tile` · `fb` | Reorganiza as 4 janelas na grade 2×2 ou salva captura PNG |
@@ -146,13 +147,13 @@ trios/
 
 ## Escopo Atual e Roadmap
 
-O **v0.5** entrega hypervisor KVM próprio com IRQCHIP/PIT2, preempção real salvando todos os 15 GPRs, `CR3` isolada por processo (0 vazamentos), disco DMA persistente (`TriFS`) compartilhado entre Linux/Windows/macOS, compositor gráfico bare-metal interativo com mouse/arraste/Z-order/dock clicável/teclado ao vivo (`--gui`) e execução de binários C externos (`--exec`). Ainda é single-core, sem rede e sem frameworks gráficos proprietários (Win32/Cocoa).
+O **v0.6** entrega hypervisor KVM próprio com IRQCHIP/PIT2, preempção real salvando todos os 15 GPRs, `CR3` isolada por processo (0 vazamentos), disco DMA persistente (`TriFS`) compartilhado entre Linux/Windows/macOS, compositor gráfico bare-metal interativo (`--gui`) com **apps gráficos nativos em Ring 3 (`sys_ioctl`, `win32k`, `Mach/Quartz`)** e execução de binários C externos (`--exec`). Ainda é single-core, sem rede e sem dynamic linker.
 
 **Próximos passos:**
 - [ ] **SMP multi-core** (2+ vCPUs no `trios-vmm` + spinlocks e fila de escalonamento SMP no kernel)
 - [ ] **Dynamic linker / imports** para carregar executáveis ELF/PE/Mach-O linkados dinamicamente
 - [ ] **Pilha de rede virtual (`TriNet` / virtio-net)** compartilhada entre personalidades
-- [ ] **Apps gráficos nativos em Ring 3** desenhando pixels diretamente em superfícies do compositor via syscall de janela
+- [ ] **Áudio sintético virtual (`TriAudio`)** via DMA/SDL3 controlado por Ring 3
 
 ## Licença
 

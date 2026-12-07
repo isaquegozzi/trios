@@ -33,6 +33,24 @@ pub static INITFS: &[InitFile] = &[
         description: "Teste de seguranca Ring 3: tenta ler memoria Ring 0 (0x00100000) -> #PF isolado",
         bytes: include_bytes!("../../../assets/fault_test.elf"),
     },
+    InitFile {
+        name: "gfx_linux",
+        path: "/bin/linux/gfx.elf",
+        description: "App grafico Ring 3 Linux (sys_ioctl #16 -> Spectrum Equalizer 16 frames)",
+        bytes: include_bytes!("../../../assets/gfx_linux.elf"),
+    },
+    InitFile {
+        name: "gfx_windows",
+        path: "/bin/windows/gfx.exe",
+        description: "App grafico Ring 3 Windows (win32k 0x1002 NtGdiPatBlt -> Fluent Tiles)",
+        bytes: include_bytes!("../../../assets/gfx_windows.exe"),
+    },
+    InitFile {
+        name: "gfx_macos",
+        path: "/bin/macos/gfx.macho",
+        description: "App grafico Ring 3 macOS (Mach/Quartz 0x01000051 -> Aurora Waves)",
+        bytes: include_bytes!("../../../assets/gfx_macos.macho"),
+    },
 ];
 
 static mut EXT_BINS: [ExtBinaryDesc; MAX_EXT_BINS] = [ExtBinaryDesc::empty(); MAX_EXT_BINS];

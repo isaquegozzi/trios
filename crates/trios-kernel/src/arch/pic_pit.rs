@@ -46,14 +46,13 @@ pub fn arm_oneshot_ms(ms: u32) {
     let clamped = ms.clamp(1, 50);
     let divisor = (clamped * PIT_TICKS_PER_MS).clamp(100, 65535) as u16;
     unsafe {
-        // 1. Reset Master PIC (clears any stale IRR bit 0) with IRQ 0 still masked
-        reset_pics(0xFF);
-        // 2. Program PIT Mode 0 + full lobyte/hibyte (cancels any prior KVM hrtimer and starts fresh)
+        // 1. Mask IRQ 0 and reprogram PIT Mode 0 FIRST so PIT OUT0 drops LOW before PIC reset!
+        outb(PIC1_DATA, 0xFF);
         outb(PIT_CMD, 0x30);
         outb(PIT_CH0_DATA, (divisor & 0xFF) as u8);
         outb(PIT_CH0_DATA, (divisor >> 8) as u8);
-        // 3. Unmask ONLY IRQ 0 right before entering Ring 3
-        outb(PIC1_DATA, 0xFE);
+        // 2. Reset Master/Slave PIC (clears any stale IRR bit 0 while OUT0 is guaranteed LOW) and unmask IRQ 0
+        reset_pics(0xFE);
     }
 }
 

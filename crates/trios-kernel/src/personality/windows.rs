@@ -4,8 +4,8 @@
 
 use crate::arch::serial;
 use crate::core_os::{
-    core_open_file, core_read, core_write, current_addr_space, with_kernel, CoreError,
-    SyscallAction,
+    compositor, core_open_file, core_read, core_write, current_addr_space, with_kernel, CoreError,
+    PersonalityKind, SyscallAction,
 };
 use crate::kprintln;
 use crate::personality::{user_slice, user_slice_mut};
@@ -18,6 +18,11 @@ const NT_TERMINATE_PROCESS: u64 = 0x002C;
 const NT_YIELD_EXECUTION: u64 = 0x0046;
 const NT_CREATE_FILE: u64 = 0x0055;
 const NT_DISPLAY_STRING: u64 = 0x00B2;
+
+// Real Windows NT win32k.sys graphical syscall range (0x1000+)
+const NT_GDI_CLEAR_SURFACE: u64 = 0x1001;
+const NT_GDI_PAT_BLT: u64 = 0x1002;
+const NT_GDI_FLUSH: u64 = 0x1003;
 
 const STATUS_SUCCESS: u64 = 0x0000_0000;
 const STATUS_NOT_IMPLEMENTED: u64 = 0xC000_0002;
@@ -346,6 +351,33 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
                 Err(_) => set_ret(STATUS_OBJECT_NAME_NOT_FOUND),
             }
             SyscallAction::Continue
+        }
+        NT_GDI_CLEAR_SURFACE => {
+            let pid = with_kernel(|k| k.procs[slot].pid);
+            compositor::gfx_clear(PersonalityKind::WindowsNt, pid, frame.r10 as u32);
+            set_ret(STATUS_SUCCESS);
+            SyscallAction::Continue
+        }
+        NT_GDI_PAT_BLT => {
+            let pid = with_kernel(|k| k.procs[slot].pid);
+            let Some(raw) = (unsafe { user_slice(frame.r10, 20) }) else {
+                set_ret(STATUS_ACCESS_VIOLATION);
+                return SyscallAction::Continue;
+            };
+            let x = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let y = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+            let w = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            let h = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+            let col = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+            compositor::gfx_fill_rect(PersonalityKind::WindowsNt, pid, x, y, w, h, col);
+            set_ret(STATUS_SUCCESS);
+            SyscallAction::Continue
+        }
+        NT_GDI_FLUSH => {
+            let pid = with_kernel(|k| k.procs[slot].pid);
+            compositor::gfx_present(PersonalityKind::WindowsNt, pid);
+            set_ret(STATUS_SUCCESS);
+            SyscallAction::Yield
         }
         NT_YIELD_EXECUTION => {
             if trace {

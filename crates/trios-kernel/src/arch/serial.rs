@@ -58,7 +58,7 @@ pub fn read_byte_blocking() -> u8 {
         if let Some(b) = try_read_byte() {
             return b;
         }
-        core::hint::spin_loop();
+        let _ = crate::core_os::input::poll_host();
     }
 }
 

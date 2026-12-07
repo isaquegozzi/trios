@@ -76,8 +76,8 @@ pub extern "C" fn _start(boot_info_phys: u64) -> ! {
 
     kprintln!();
     kprintln!("\x1b[1;36m  ______     _  ____  _____ \x1b[0m");
-    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.5\x1b[0m — Interactive Polyglot Microkernel + Desktop");
-    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  PIT OneShot 8ms · CR3/PID · TriFS Disk · Mouse+Teclado");
+    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.6\x1b[0m — Polyglot OS + Native Ring-3 Graphics");
+    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  Linux ioctl · WinNT win32k · macOS Quartz · TriFS Disk");
     kprintln!("\x1b[1;36m / / / /  / // /_/ /___/ /  \x1b[0m  Mundos: \x1b[32mLinux @0x400000\x1b[0m + \x1b[36mWinNT @0x140000000\x1b[0m + \x1b[35mmacOS @0x100000000\x1b[0m");
     kprintln!("\x1b[1;36m/_/ /_/  /_/ \\____//____/   \x1b[0m");
     kprintln!();

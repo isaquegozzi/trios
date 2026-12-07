@@ -437,15 +437,281 @@ fn build_ring3_fault_test() -> Vec<u8> {
     elf64::build_executable(LINUX_BASE, 0, &payload)
 }
 
+const GFX_FRAMES: usize = 16;
+const GFX_RECTS_PER_FRAME: usize = 12;
+const GFX_FRAME_PACING_ITERS: u64 = 1_200_000;
+
+fn push_rect(buf: &mut Vec<u8>, x: u32, y: u32, w: u32, h: u32, color: u32) {
+    buf.extend_from_slice(&x.to_le_bytes());
+    buf.extend_from_slice(&y.to_le_bytes());
+    buf.extend_from_slice(&w.to_le_bytes());
+    buf.extend_from_slice(&h.to_le_bytes());
+    buf.extend_from_slice(&color.to_le_bytes());
+}
+
+/// Build `/bin/linux/gfx.elf`: animated emerald spectrum analyzer via real Linux `sys_ioctl(#16)`!
+fn build_linux_gfx() -> Vec<u8> {
+    let header = b"[Linux GFX] sys_ioctl(#16) Ring-3 Canvas\nSpectrum Equalizer (16 frames @ CR3)\n";
+    let data_offset: u64 = 0x180;
+    let header_vaddr = LINUX_BASE + data_offset;
+    let rects_offset = ((data_offset as usize + header.len() + 15) & !15) as u64;
+    let rects_vaddr = LINUX_BASE + rects_offset;
+
+    let mut rects = Vec::with_capacity(GFX_FRAMES * GFX_RECTS_PER_FRAME * 20);
+    for f in 0..GFX_FRAMES {
+        for bar in 0..GFX_RECTS_PER_FRAME {
+            // Smooth pulsing wave height across 12 emerald/lime spectrum bars (canvas 176x52)
+            let phase = (f * 3 + bar * 5) % 16;
+            let tri = if phase < 8 { phase } else { 15 - phase };
+            let bh = (8 + tri * 5) as u32;
+            let x = (4 + bar * 14) as u32;
+            let y = 50u32.saturating_sub(bh);
+            let col = if bh > 34 {
+                0xFF4A_DE80
+            } else if bh > 22 {
+                0xFF34_D399
+            } else {
+                0xFF10_B981
+            };
+            push_rect(&mut rects, x, y, 10, bh, col);
+        }
+    }
+
+    let mut a = Asm::new();
+    // Print header via sys_write(1, header, len)
+    a.mov_imm64(Reg::Rax, 1);
+    a.mov_imm64(Reg::Rdi, 1);
+    a.mov_imm64(Reg::Rsi, header_vaddr);
+    a.mov_imm64(Reg::Rdx, header.len() as u64);
+    a.syscall();
+
+    // r12 = rect_ptr, r13 = remaining frames
+    a.mov_imm64(Reg::R12, rects_vaddr);
+    a.mov_imm64(Reg::R13, GFX_FRAMES as u64);
+
+    let frame_loop = a.label();
+    // sys_ioctl(1, TRIOS_IOCTL_GFX_CLEAR=0x54520001, 0xFF0A1412)
+    a.mov_imm64(Reg::Rax, 16);
+    a.mov_imm64(Reg::Rdi, 1);
+    a.mov_imm64(Reg::Rsi, 0x5452_0001);
+    a.mov_imm64(Reg::Rdx, 0xFF0A_1412);
+    a.syscall();
+
+    // Inner loop: 12 rects via sys_ioctl(1, TRIOS_IOCTL_GFX_RECT=0x54520002, r12)
+    a.mov_imm64(Reg::R14, GFX_RECTS_PER_FRAME as u64);
+    let rect_loop = a.label();
+    a.mov_imm64(Reg::Rax, 16);
+    a.mov_imm64(Reg::Rdi, 1);
+    a.mov_imm64(Reg::Rsi, 0x5452_0002);
+    a.mov_rr(Reg::Rdx, Reg::R12);
+    a.syscall();
+    a.add_r_imm8(Reg::R12, 20);
+    a.dec_r(Reg::R14);
+    a.jnz_to(rect_loop);
+
+    // Present frame + yield: sys_ioctl(1, TRIOS_IOCTL_GFX_PRESENT=0x54520003, 0)
+    a.mov_imm64(Reg::Rax, 16);
+    a.mov_imm64(Reg::Rdi, 1);
+    a.mov_imm64(Reg::Rsi, 0x5452_0003);
+    a.mov_imm64(Reg::Rdx, 0);
+    a.syscall();
+
+    a.emit_busy_loop(GFX_FRAME_PACING_ITERS);
+    a.dec_r(Reg::R13);
+    a.jnz_to(frame_loop);
+
+    // sys_exit(0)
+    a.mov_imm64(Reg::Rax, 60);
+    a.mov_imm64(Reg::Rdi, 0);
+    a.syscall();
+
+    let mut payload = a.into_bytes();
+    assert!(payload.len() <= data_offset as usize);
+    payload.resize(data_offset as usize, 0);
+    payload.extend_from_slice(header);
+    payload.resize(rects_offset as usize, 0);
+    payload.extend_from_slice(&rects);
+
+    elf64::build_executable(LINUX_BASE, 0, &payload)
+}
+
+/// Build `/bin/windows/gfx.exe`: animated Fluent cyan/indigo sweeping tiles via Windows `win32k` (`0x1001..0x1003`)!
+fn build_windows_gfx() -> Vec<u8> {
+    let text_rva: u32 = 0x1000;
+    let rdata_rva: u32 = 0x2000;
+    let rdata_vaddr = WINDOWS_BASE + rdata_rva as u64;
+
+    let hdr_str = "[WinNT GFX] win32k 0x1002 NtGdiPatBlt\nFluent Radar Tiles (16 frames @ CR3)\n";
+    let utf16: Vec<u16> = hdr_str.encode_utf16().collect();
+    let utf16_blen = (utf16.len() * 2) as u16;
+
+    let ustr_vaddr = rdata_vaddr;
+    let buf_vaddr = rdata_vaddr + 0x10;
+    let rects_off = 0x140usize;
+    let rects_vaddr = rdata_vaddr + rects_off as u64;
+
+    let mut rects = Vec::with_capacity(GFX_FRAMES * GFX_RECTS_PER_FRAME * 20);
+    for f in 0..GFX_FRAMES {
+        // 10 sweeping Fluent grid tiles + 2 animated progress bars at bottom
+        for tile in 0..10 {
+            let x = (8 + (tile % 5) * 32) as u32;
+            let y = (4 + (tile / 5) * 18) as u32;
+            let dist = ((f + tile * 2) % 10) as u32;
+            let col = match dist {
+                0 | 1 => 0xFF7D_D3FC,
+                2 | 3 => 0xFF38_BDF8,
+                4 | 5 => 0xFF02_84C7,
+                _ => 0xFF1E_3A5F,
+            };
+            push_rect(&mut rects, x, y, 26, 13, col);
+        }
+        // Bottom sweeping Fluent progress track & active indicator
+        push_rect(&mut rects, 8, 42, 160, 6, 0xFF17_253A);
+        let prog_w = (16 + f * 9) as u32;
+        push_rect(&mut rects, 8, 42, prog_w.min(160), 6, 0xFF38_BDF8);
+    }
+
+    let mut rdata = vec![0u8; rects_off + rects.len()];
+    rdata[0..2].copy_from_slice(&utf16_blen.to_le_bytes());
+    rdata[2..4].copy_from_slice(&utf16_blen.to_le_bytes());
+    rdata[8..16].copy_from_slice(&buf_vaddr.to_le_bytes());
+    let mut cur = 0x10usize;
+    for ch in utf16 {
+        rdata[cur..cur + 2].copy_from_slice(&ch.to_le_bytes());
+        cur += 2;
+    }
+    assert!(cur <= rects_off);
+    rdata[rects_off..rects_off + rects.len()].copy_from_slice(&rects);
+
+    let mut a = Asm::new();
+    a.sub_rsp_imm8(0x40);
+
+    // NtDisplayString(&ustr)
+    a.mov_imm64(Reg::Rcx, ustr_vaddr);
+    a.mov_rr(Reg::R10, Reg::Rcx);
+    a.mov_imm64(Reg::Rax, 0x00B2);
+    a.syscall();
+
+    a.mov_imm64(Reg::R12, rects_vaddr);
+    a.mov_imm64(Reg::R13, GFX_FRAMES as u64);
+
+    let frame_loop = a.label();
+    // win32k NtGdiClearSurface (0x1001)
+    a.mov_imm64(Reg::R10, 0xFF0A_1220);
+    a.mov_imm64(Reg::Rax, 0x1001);
+    a.syscall();
+
+    a.mov_imm64(Reg::R14, GFX_RECTS_PER_FRAME as u64);
+    let rect_loop = a.label();
+    // win32k NtGdiPatBlt (0x1002)
+    a.mov_rr(Reg::R10, Reg::R12);
+    a.mov_imm64(Reg::Rax, 0x1002);
+    a.syscall();
+    a.add_r_imm8(Reg::R12, 20);
+    a.dec_r(Reg::R14);
+    a.jnz_to(rect_loop);
+
+    // win32k NtGdiFlush (0x1003) -> present + yield
+    a.mov_imm64(Reg::Rax, 0x1003);
+    a.syscall();
+
+    a.emit_busy_loop(GFX_FRAME_PACING_ITERS);
+    a.dec_r(Reg::R13);
+    a.jnz_to(frame_loop);
+
+    // NtTerminateProcess(-1, 0)
+    a.mov_imm64(Reg::R10, u64::MAX);
+    a.mov_imm64(Reg::Rdx, 0);
+    a.mov_imm64(Reg::Rax, 0x002C);
+    a.syscall();
+
+    let text = a.into_bytes();
+    pe32plus::build_executable(WINDOWS_BASE, text_rva, 0, &text, rdata_rva, &rdata)
+}
+
+/// Build `/bin/macos/gfx.macho`: animated Aurora purple/coral waves via XNU Mach/Quartz trap `0x0100_0050..52`!
+fn build_macos_gfx() -> Vec<u8> {
+    let header = b"[macOS GFX] Mach/Quartz Trap 0x01000051\nCoreGraphics Aurora Waves (16 frames)\n";
+    let data_offset: u64 = 0x180;
+    let header_vaddr = MACOS_BASE + data_offset;
+    let rects_offset = ((data_offset as usize + header.len() + 15) & !15) as u64;
+    let rects_vaddr = MACOS_BASE + rects_offset;
+
+    let mut rects = Vec::with_capacity(GFX_FRAMES * GFX_RECTS_PER_FRAME * 20);
+    let palette: [u32; 4] = [0xFFC0_84FC, 0xFFF4_72B6, 0xFFFB_923C, 0xFF81_8CF8];
+    for f in 0..GFX_FRAMES {
+        for seg in 0..GFX_RECTS_PER_FRAME {
+            let x = (4 + seg * 14) as u32;
+            let wave = (f * 2 + seg * 3) % 16;
+            let y_off = if wave < 8 { wave * 4 } else { (15 - wave) * 4 };
+            let y = (6 + y_off) as u32;
+            let col = palette[(seg + f) % palette.len()];
+            push_rect(&mut rects, x, y, 12, 12, col);
+        }
+    }
+
+    let mut a = Asm::new();
+    // XNU BSD write(1, header, len)
+    a.mov_imm64(Reg::Rax, 0x0200_0004);
+    a.mov_imm64(Reg::Rdi, 1);
+    a.mov_imm64(Reg::Rsi, header_vaddr);
+    a.mov_imm64(Reg::Rdx, header.len() as u64);
+    a.syscall();
+
+    a.mov_imm64(Reg::R12, rects_vaddr);
+    a.mov_imm64(Reg::R13, GFX_FRAMES as u64);
+
+    let frame_loop = a.label();
+    // Mach/Quartz Clear (0x0100_0050)
+    a.mov_imm64(Reg::Rax, 0x0100_0050);
+    a.mov_imm64(Reg::Rdi, 0xFF14_0D1F);
+    a.syscall();
+
+    a.mov_imm64(Reg::R14, GFX_RECTS_PER_FRAME as u64);
+    let rect_loop = a.label();
+    // Mach/Quartz FillRect (0x0100_0051)
+    a.mov_imm64(Reg::Rax, 0x0100_0051);
+    a.mov_rr(Reg::Rdi, Reg::R12);
+    a.syscall();
+    a.add_r_imm8(Reg::R12, 20);
+    a.dec_r(Reg::R14);
+    a.jnz_to(rect_loop);
+
+    // Mach/Quartz Present (0x0100_0052) -> present + yield
+    a.mov_imm64(Reg::Rax, 0x0100_0052);
+    a.syscall();
+
+    a.emit_busy_loop(GFX_FRAME_PACING_ITERS);
+    a.dec_r(Reg::R13);
+    a.jnz_to(frame_loop);
+
+    // XNU BSD exit(0)
+    a.mov_imm64(Reg::Rax, 0x0200_0001);
+    a.mov_imm64(Reg::Rdi, 0);
+    a.syscall();
+
+    let mut payload = a.into_bytes();
+    assert!(payload.len() <= data_offset as usize);
+    payload.resize(data_offset as usize, 0);
+    payload.extend_from_slice(header);
+    payload.resize(rects_offset as usize, 0);
+    payload.extend_from_slice(&rects);
+
+    macho64::build_executable(MACOS_BASE, 0, &payload)
+}
+
 fn main() {
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
     fs::create_dir_all(&out_dir).expect("failed to create assets/");
 
-    let artifacts: [(&str, Vec<u8>, BinaryFormat); 4] = [
+    let artifacts: [(&str, Vec<u8>, BinaryFormat); 7] = [
         ("hello_linux.elf", build_linux_hello(), BinaryFormat::Elf64),
         ("hello_windows.exe", build_windows_hello(), BinaryFormat::Pe32Plus),
         ("hello_macos.macho", build_macos_hello(), BinaryFormat::MachO64),
         ("fault_test.elf", build_ring3_fault_test(), BinaryFormat::Elf64),
+        ("gfx_linux.elf", build_linux_gfx(), BinaryFormat::Elf64),
+        ("gfx_windows.exe", build_windows_gfx(), BinaryFormat::Pe32Plus),
+        ("gfx_macos.macho", build_macos_gfx(), BinaryFormat::MachO64),
     ];
 
     for (name, bytes, expected_fmt) in artifacts {

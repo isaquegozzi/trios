@@ -231,7 +231,7 @@ fn main() {
     });
 
     let gui_window = if enable_gui {
-        match LiveWindow::open(FB_WIDTH, FB_HEIGHT, "TriOS v0.5 — Interactive Polyglot Desktop") {
+        match LiveWindow::open(FB_WIDTH, FB_HEIGHT, "TriOS v0.6 — Polyglot OS + Native Ring-3 GFX") {
             Ok(w) => Some(w),
             Err(e) => {
                 eprintln!("[TriOS-VMM] Aviso --gui: {e} (continuando headless)");
@@ -353,6 +353,7 @@ fn main() {
     let mut tx_buf: Vec<u8> = Vec::with_capacity(256);
     let mut pending_gui_events: Vec<InputEvent> = Vec::with_capacity(32);
     let mut last_gui_poll = Instant::now();
+    let mut last_gui_present = Instant::now() - Duration::from_millis(50);
 
     let flush_tx = |buf: &mut Vec<u8>, out: &mut io::Stdout| {
         if !buf.is_empty() {
@@ -431,10 +432,11 @@ fn main() {
                         data[0] = serial_in.pop_byte();
                     }
                     (0x3FD, KVM_EXIT_IO_IN) => {
-                        // Flush any partial prompt (e.g. `trios:ring0> `) before waiting for input
-                        flush_tx(&mut tx_buf, &mut stdout);
+                        // Non-blocking UART Line Status Register: TX always ready (0x60), RX ready if buffered.
+                        // Never block/poll stdin here because serial::write_byte() checks 0x3FD on every byte!
+                        // Idle stdin + GUI sleeping happens cleanly in INPUT_POLL_PORT (0xF7).
                         let mut lsr = 0x60u8;
-                        if !demo_mode && serial_in.poll_bytes(15) {
+                        if !demo_mode && serial_in.has_buffered() {
                             lsr |= 0x01;
                         }
                         data[0] = lsr;
@@ -471,17 +473,33 @@ fn main() {
                     }
                     // Framebuffer flush hypercall (port 0xF5):
                     //   val == 1 -> Live SDL3 GUI + PNG file export
-                    //   val == 2 -> Fast live SDL3 GUI present ONLY (60+ FPS window drag!)
+                    //   val == 2 -> Fast live SDL3 GUI present ONLY (capped ~60Hz for smooth non-blocking Wayland!)
                     (p, KVM_EXIT_IO_OUT) if p == FB_FLUSH_PORT => {
                         let mode = data[0];
                         let fb_start = FB_PHYS_ADDR as usize;
                         let fb_len = (FB_WIDTH as usize) * (FB_HEIGHT as usize) * 4;
-                        let fb_bytes = &vm.ram_slice()[fb_start..fb_start + fb_len];
                         if let Some(ref win) = gui_window {
-                            win.present(fb_bytes);
+                            if mode != 2 || last_gui_present.elapsed() >= Duration::from_millis(12) {
+                                {
+                                    let fb_bytes = &vm.ram_slice()[fb_start..fb_start + fb_len];
+                                    win.present(fb_bytes);
+                                }
+                                last_gui_present = Instant::now();
+                                // Keep Wayland socket drained right after presenting so compositor never stalls
+                                if win.poll_events(&mut pending_gui_events) {
+                                    flush_tx(&mut tx_buf, &mut stdout);
+                                    drop(_tty_guard);
+                                    eprintln!("\x1b[2m[TriOS-VMM] Janela SDL3 fechada pelo usuario.\x1b[0m");
+                                    process::exit(0);
+                                }
+                                if !pending_gui_events.is_empty() {
+                                    push_events_to_ring(vm.ram_slice_mut(), &mut pending_gui_events);
+                                }
+                            }
                         }
                         if mode != 2 {
                             flush_tx(&mut tx_buf, &mut stdout);
+                            let fb_bytes = &vm.ram_slice()[fb_start..fb_start + fb_len];
                             match png::write_argb_png(&screenshot_path, FB_WIDTH, FB_HEIGHT, fb_bytes) {
                                 Ok(()) => {
                                     eprintln!(

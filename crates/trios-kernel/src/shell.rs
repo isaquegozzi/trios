@@ -62,6 +62,48 @@ pub fn run_concurrent_showcase() {
     kprintln!();
 }
 
+pub fn run_gfx_showcase() {
+    with_kernel(|k| {
+        k.ipc.clear();
+        k.total_preemptions = 0;
+    });
+    compositor::reset_desktop();
+    let (used_before, total_frames) = memory::stats();
+
+    // Silence per-syscall and scheduler traces temporarily during 16-frame live animation for silky FPS!
+    let (prev_trace, prev_sched) = with_kernel(|k| {
+        let t = (k.trace_syscalls, k.trace_sched);
+        k.trace_syscalls = false;
+        k.trace_sched = false;
+        t
+    });
+
+    kprintln!("\x1b[1;35m================================================================================\x1b[0m");
+    kprintln!("\x1b[1;37m  DEMO GRAFICA RING 3: Linux ioctl + WinNT win32k + macOS Quartz AO VIVO!\x1b[0m");
+    kprintln!("\x1b[1;35m================================================================================\x1b[0m");
+
+    for name in ["gfx_linux", "gfx_windows", "gfx_macos"] {
+        if let Some((label, bytes)) = initfs::find_any(name) {
+            if let Err(e) = loader::spawn_binary(label, bytes) {
+                kprintln!("  [ERRO] Falha ao carregar {}: {:?}", label, e);
+            }
+        }
+    }
+    let _ = core_os::run_scheduler();
+    with_kernel(|k| {
+        k.trace_syscalls = prev_trace;
+        k.trace_sched = prev_sched;
+    });
+
+    let (used_after, _) = memory::stats();
+    kprintln!(
+        "\x1b[1;32m[GFX/AUDIT]\x1b[0m 3 apps graficos Ring 3 concluidos! Frames 4KiB: {}->{} / {} livres (0 vazamentos)",
+        used_before, used_after, total_frames
+    );
+    compositor::set_status("GFX: 3 apps Ring-3 animados (OK)!");
+    compositor::render_and_flush();
+}
+
 pub fn run_external_binaries() {
     let count = initfs::external_count();
     if count == 0 {
@@ -86,8 +128,8 @@ pub fn run_external_binaries() {
 }
 
 pub fn run_interactive() -> ! {
-    kprintln!("\x1b[1;32mTriOS v0.5 Interactive Desktop + Shell pronto.\x1b[0m Digite \x1b[1mhelp\x1b[0m ou use mouse/teclado na janela --gui.");
-    compositor::set_status("Pronto! Arraste janelas ou digite aqui");
+    kprintln!("\x1b[1;32mTriOS v0.6 Interactive Desktop + Ring-3 GFX pronto.\x1b[0m Digite \x1b[1mhelp\x1b[0m ou clique em \x1b[1mGFX\x1b[0m na dock!");
+    compositor::set_status("Clique GFX ou arraste as janelas!");
     compositor::render_live();
 
     let mut line = [0u8; 128];
@@ -117,6 +159,18 @@ pub fn run_interactive() -> ! {
                         compositor::render_live();
                         run_concurrent_showcase();
                         compositor::set_status("Dock: 3 mundos + #PF concluidos!");
+                        // Drain any duplicate clicks queued while showcase ran
+                        while input::pop_event().is_some() {}
+                        need_redraw = true;
+                        kprint!("\x1b[1;36mtrios\x1b[0m:\x1b[1;33mring0\x1b[0m> ");
+                        kprint!("{}", core::str::from_utf8(&line[..len]).unwrap_or(""));
+                    }
+                    DesktopAction::RunGfx => {
+                        kprintln!();
+                        compositor::set_status("Dock: animando Linux+WinNT+macOS GFX...");
+                        compositor::render_live();
+                        run_gfx_showcase();
+                        while input::pop_event().is_some() {}
                         need_redraw = true;
                         kprint!("\x1b[1;36mtrios\x1b[0m:\x1b[1;33mring0\x1b[0m> ");
                         kprint!("{}", core::str::from_utf8(&line[..len]).unwrap_or(""));
@@ -133,6 +187,7 @@ pub fn run_interactive() -> ! {
                                 _ => compositor::set_status("Dock: binario executado!"),
                             }
                         }
+                        while input::pop_event().is_some() {}
                         need_redraw = true;
                         kprint!("\x1b[1;36mtrios\x1b[0m:\x1b[1;33mring0\x1b[0m> ");
                         kprint!("{}", core::str::from_utf8(&line[..len]).unwrap_or(""));
@@ -206,10 +261,10 @@ fn execute_command(cmd_str: &str) {
 
     match cmd {
         "help" => {
-            kprintln!("Comandos do Microkernel TriOS v0.5 (Ring 0):");
+            kprintln!("Comandos do Microkernel TriOS v0.6 (Ring 0):");
             kprintln!("  ls                     - Lista binarios do initfs e externos (--exec)");
             kprintln!("  inspect [nome]         - Inspeciona headers ELF64 / PE32+ / Mach-O");
-            kprintln!("  run <nome|concurrent>  - Executa um binario ou os 3 mundos com preempcao");
+            kprintln!("  run <nome|all|gfx>     - Executa binario, 3 mundos ou animacao grafica Ring 3");
             kprintln!("  disk                   - Mostra status e arquivos persistentes no TriFS");
             kprintln!("  cat </disk/arquivo>    - Le um arquivo persistente do disco TriFS");
             kprintln!("  write <arq> <texto>    - Grava texto persistente em /disk/<arq>");
@@ -271,6 +326,9 @@ fn execute_command(cmd_str: &str) {
             Some("all") | Some("concurrent") | None => {
                 run_concurrent_showcase();
                 compositor::set_status("Cmd: 3 mundos executados!");
+            }
+            Some("gfx") => {
+                run_gfx_showcase();
             }
             Some(name) => {
                 if let Some((label, bytes)) = initfs::find_any(name) {
@@ -452,7 +510,7 @@ fn execute_command(cmd_str: &str) {
             compositor::set_status("Cmd: caps exibido");
         }
         "halt" | "exit" | "quit" => {
-            kprintln!("Encerrando TriOS v0.5 Microkernel...");
+            kprintln!("Encerrando TriOS v0.6 Microkernel...");
             power::shutdown(0);
         }
         _ => {

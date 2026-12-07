@@ -111,6 +111,10 @@ impl SerialInput {
         false
     }
 
+    pub fn has_buffered(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
     pub fn pop_byte(&mut self) -> u8 {
         self.queue.pop_front().unwrap_or(0)
     }

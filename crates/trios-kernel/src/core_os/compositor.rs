@@ -16,6 +16,10 @@ use trios_formats::boot::{
 const MAX_LINES: usize = 9;
 const MAX_COLS: usize = 44;
 
+/// Ring-3 per-window pixel canvas resolution (blitted 2x crisp -> 352x104 px inside each window!)
+pub const GFX_W: usize = 176;
+pub const GFX_H: usize = 52;
+
 pub const WIN_LINUX: usize = 0;
 pub const WIN_WINDOWS: usize = 1;
 pub const WIN_MACOS: usize = 2;
@@ -26,6 +30,7 @@ pub enum DesktopAction {
     None,
     Redraw,
     RunAll,
+    RunGfx,
     RunBinary(&'static str),
 }
 
@@ -62,13 +67,14 @@ struct DockBtn {
 
 const DOCK_Y: i32 = 464;
 const DOCK_H: i32 = 28;
-const DOCK_BTNS: [DockBtn; 6] = [
-    DockBtn { label: "ALL",   x: 158, w: 68, bg: 0xFF13_3044, bg_hover: 0xFF1D_4C6E, fg: 0xFF38_BDF8 },
-    DockBtn { label: "LINUX", x: 234, w: 76, bg: 0xFF14_3529, bg_hover: 0xFF1E_5441, fg: 0xFF34_D399 },
-    DockBtn { label: "WINNT", x: 318, w: 76, bg: 0xFF12_2B3E, bg_hover: 0xFF1B_4463, fg: 0xFF38_BDF8 },
-    DockBtn { label: "MACOS", x: 402, w: 76, bg: 0xFF2B_1A3D, bg_hover: 0xFF43_2860, fg: 0xFFC0_84FC },
-    DockBtn { label: "FAULT", x: 486, w: 76, bg: 0xFF3B_181E, bg_hover: 0xFF5D_242D, fg: 0xFFF8_7171 },
-    DockBtn { label: "TILE",  x: 570, w: 72, bg: 0xFF36_2912, bg_hover: 0xFF57_421C, fg: 0xFFFB_BF24 },
+const DOCK_BTNS: [DockBtn; 7] = [
+    DockBtn { label: "ALL",   x: 120, w: 66, bg: 0xFF13_3044, bg_hover: 0xFF1D_4C6E, fg: 0xFF38_BDF8 },
+    DockBtn { label: "GFX",   x: 194, w: 66, bg: 0xFF2D_1842, bg_hover: 0xFF4C_2670, fg: 0xFFF4_72B6 },
+    DockBtn { label: "LINUX", x: 268, w: 74, bg: 0xFF14_3529, bg_hover: 0xFF1E_5441, fg: 0xFF34_D399 },
+    DockBtn { label: "WINNT", x: 350, w: 74, bg: 0xFF12_2B3E, bg_hover: 0xFF1B_4463, fg: 0xFF38_BDF8 },
+    DockBtn { label: "MACOS", x: 432, w: 74, bg: 0xFF2B_1A3D, bg_hover: 0xFF43_2860, fg: 0xFFC0_84FC },
+    DockBtn { label: "FAULT", x: 514, w: 74, bg: 0xFF3B_181E, bg_hover: 0xFF5D_242D, fg: 0xFFF8_7171 },
+    DockBtn { label: "TILE",  x: 596, w: 72, bg: 0xFF36_2912, bg_hover: 0xFF57_421C, fg: 0xFFFB_BF24 },
 ];
 
 #[allow(dead_code)]
@@ -81,6 +87,8 @@ pub struct WindowSurface {
     pub syscalls: u64,
     pub preemptions: u64,
     pub exit_code: Option<i64>,
+    pub gfx_active: bool,
+    pub gfx_frames: u64,
     lines: [[u8; MAX_COLS]; MAX_LINES],
     line_lens: [usize; MAX_LINES],
     cur_line: usize,
@@ -96,6 +104,8 @@ impl WindowSurface {
             syscalls: 0,
             preemptions: 0,
             exit_code: None,
+            gfx_active: false,
+            gfx_frames: 0,
             lines: [[b' '; MAX_COLS]; MAX_LINES],
             line_lens: [0; MAX_LINES],
             cur_line: 0,
@@ -212,6 +222,82 @@ fn with_comp<R>(f: impl FnOnce(&mut CompositorState) -> R) -> R {
     unsafe { f(&mut *(&raw mut COMP)) }
 }
 
+/// Separate static 32-bit ARGB pixel canvases for the 3 OS windows (176x52 each, ~108 KiB total in .bss).
+static mut GFX_CANVASES: [[u32; GFX_W * GFX_H]; 3] = [[0xFF0A_0E17; GFX_W * GFX_H]; 3];
+
+fn canvas_idx(kind: PersonalityKind) -> usize {
+    match kind {
+        PersonalityKind::Linux => 0,
+        PersonalityKind::WindowsNt => 1,
+        PersonalityKind::Darwin => 2,
+    }
+}
+
+/// Clears the active OS window's Ring-3 pixel canvas to `color` (`0xAARRGGBB`).
+pub fn gfx_clear(kind: PersonalityKind, pid: u64, color: u32) {
+    let idx = canvas_idx(kind);
+    let opaque = color | 0xFF00_0000;
+    unsafe {
+        let buf = &mut *(&raw mut GFX_CANVASES[idx]);
+        buf.fill(opaque);
+    }
+    with_comp(|c| {
+        let surf = match kind {
+            PersonalityKind::Linux => &mut c.linux,
+            PersonalityKind::WindowsNt => &mut c.windows,
+            PersonalityKind::Darwin => &mut c.macos,
+        };
+        if surf.active && surf.pid == pid {
+            surf.gfx_active = true;
+        }
+    });
+}
+
+/// Draws a filled rectangle onto the active OS window's Ring-3 pixel canvas (`176x52`).
+pub fn gfx_fill_rect(kind: PersonalityKind, pid: u64, x: u32, y: u32, w: u32, h: u32, color: u32) {
+    let idx = canvas_idx(kind);
+    let opaque = color | 0xFF00_0000;
+    let x0 = (x as usize).min(GFX_W);
+    let y0 = (y as usize).min(GFX_H);
+    let x1 = ((x as usize).saturating_add(w as usize)).min(GFX_W);
+    let y1 = ((y as usize).saturating_add(h as usize)).min(GFX_H);
+    unsafe {
+        let buf = &mut *(&raw mut GFX_CANVASES[idx]);
+        for py in y0..y1 {
+            let row = py * GFX_W;
+            for px in x0..x1 {
+                buf[row + px] = opaque;
+            }
+        }
+    }
+    with_comp(|c| {
+        let surf = match kind {
+            PersonalityKind::Linux => &mut c.linux,
+            PersonalityKind::WindowsNt => &mut c.windows,
+            PersonalityKind::Darwin => &mut c.macos,
+        };
+        if surf.active && surf.pid == pid {
+            surf.gfx_active = true;
+        }
+    });
+}
+
+/// Presents a Ring-3 graphical frame live to the SDL3 window (`outb(0xF5, 2)`).
+pub fn gfx_present(kind: PersonalityKind, pid: u64) {
+    with_comp(|c| {
+        let surf = match kind {
+            PersonalityKind::Linux => &mut c.linux,
+            PersonalityKind::WindowsNt => &mut c.windows,
+            PersonalityKind::Darwin => &mut c.macos,
+        };
+        if surf.active && surf.pid == pid {
+            surf.gfx_active = true;
+            surf.gfx_frames += 1;
+        }
+    });
+    render_live();
+}
+
 pub fn init(fb_phys: u64, width: u32, height: u32, stride: u32, timer_hz: u32) {
     with_comp(|c| {
         c.fb_phys = fb_phys;
@@ -301,6 +387,7 @@ pub fn handle_mouse_event(ev: InputEvent) -> DesktopAction {
                     if mx >= btn.x && mx < btn.x + btn.w {
                         return match btn.label {
                             "ALL" => DesktopAction::RunAll,
+                            "GFX" => DesktopAction::RunGfx,
                             "LINUX" => {
                                 if let Some(pos) = c.z_order.iter().position(|&id| id == WIN_LINUX) {
                                     for i in pos..3 { c.z_order[i] = c.z_order[i + 1]; }
@@ -628,13 +715,48 @@ fn draw_window_frame(
     }
 
     if let Some(s) = surf {
-        for row in 0..MAX_LINES {
-            let len = s.line_lens[row];
-            if len == 0 {
-                continue;
+        if s.gfx_active {
+            // Render up to 2 header text lines, then blit the 176x52 Ring-3 ARGB pixel canvas at 2x (352x104)!
+            for row in 0..2 {
+                let len = s.line_lens[row];
+                if len > 0 {
+                    let text = core::str::from_utf8(&s.lines[row][..len]).unwrap_or("");
+                    fb.draw_str(x + 10, y + 32 + (row as i32) * 12, text, 0xFFCB_D5E1);
+                }
             }
-            let text = core::str::from_utf8(&s.lines[row][..len]).unwrap_or("");
-            fb.draw_str(x + 10, y + 36 + (row as i32) * 14, text, 0xFFE2_E8F0);
+            let cidx = match style {
+                ChromeStyle::Linux => 0,
+                ChromeStyle::Windows => 1,
+                ChromeStyle::MacOs => 2,
+                ChromeStyle::Kernel => 0,
+            };
+            let cx = x + 11;
+            let cy = y + 60;
+            fb.stroke_rect(cx - 1, cy - 1, (GFX_W as i32) * 2 + 2, (GFX_H as i32) * 2 + 2, 0xFF2B_364E);
+            unsafe {
+                let canvas = &*(&raw const GFX_CANVASES[cidx]);
+                for py in 0..GFX_H {
+                    let row = py * GFX_W;
+                    let dy = cy + (py as i32) * 2;
+                    for px in 0..GFX_W {
+                        let col = canvas[row + px];
+                        let dx = cx + (px as i32) * 2;
+                        fb.put(dx, dy, col);
+                        fb.put(dx + 1, dy, col);
+                        fb.put(dx, dy + 1, col);
+                        fb.put(dx + 1, dy + 1, col);
+                    }
+                }
+            }
+        } else {
+            for row in 0..MAX_LINES {
+                let len = s.line_lens[row];
+                if len == 0 {
+                    continue;
+                }
+                let text = core::str::from_utf8(&s.lines[row][..len]).unwrap_or("");
+                fb.draw_str(x + 10, y + 36 + (row as i32) * 14, text, 0xFFE2_E8F0);
+            }
         }
 
         let fy = y + h - 22;
@@ -643,11 +765,19 @@ fn draw_window_frame(
 
         let mut f = BufFmt::new();
         if s.active {
-            let _ = write!(
-                f,
-                "PID:{} CR3:{:#x} sys:{} preempt:{}",
-                s.pid, s.cr3, s.syscalls, s.preemptions
-            );
+            if s.gfx_active {
+                let _ = write!(
+                    f,
+                    "PID:{} CR3:{:#x} frames:{} preempt:{}",
+                    s.pid, s.cr3, s.gfx_frames, s.preemptions
+                );
+            } else {
+                let _ = write!(
+                    f,
+                    "PID:{} CR3:{:#x} sys:{} preempt:{}",
+                    s.pid, s.cr3, s.syscalls, s.preemptions
+                );
+            }
         } else {
             let _ = write!(f, "(clique na dock para executar)");
         }
@@ -735,8 +865,8 @@ fn render_internal(export_png: bool) {
     // 2. Top System Bar (h = 28)
     fb.fill_rect(0, 0, w as i32, 28, 0xFF0B_0F19);
     fb.fill_rect(0, 27, w as i32, 1, 0xFF27_324A);
-    fb.draw_str(14, 10, "TriOS v0.5", 0xFF38_BDF8);
-    fb.draw_str(104, 10, "| Interactive Polyglot OS", 0xFF94_A3B8);
+    fb.draw_str(14, 10, "TriOS v0.6", 0xFF38_BDF8);
+    fb.draw_str(104, 10, "| Polyglot OS + Ring-3 GFX", 0xFF94_A3B8);
 
     let (used_frames, total_frames) = memory::stats();
     let (_, boot_cnt, _, sec_r, sec_w, disk_files, _) = disk::stats();
@@ -857,9 +987,9 @@ fn render_internal(export_png: bool) {
         }
     }
 
-    // 4. Interactive Clickable Bottom Dock (always on top of windows!)
-    let dock_x = 148;
-    let dock_w = 504;
+    // 4. Interactive Clickable Bottom Dock (7 buttons, centered across 800px)
+    let dock_x = 110;
+    let dock_w = 568;
     fb.fill_rect(dock_x, DOCK_Y, dock_w, DOCK_H, 0xFF13_1A28);
     fb.stroke_rect(dock_x, DOCK_Y, dock_w, DOCK_H, 0xFF2E_3B55);
 

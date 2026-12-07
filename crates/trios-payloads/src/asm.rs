@@ -17,6 +17,8 @@ pub enum Reg {
     R10 = 10,
     R11 = 11,
     R12 = 12,
+    R13 = 13,
+    R14 = 14,
 }
 
 pub struct Asm {
@@ -116,6 +118,39 @@ impl Asm {
         let target = self.code.len();
         let rel = (target as isize - next_ip as isize) as i32;
         self.code[patch_off..patch_off + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    /// `add reg, imm8` (64-bit, unsigned <= 127)
+    pub fn add_r_imm8(&mut self, reg: Reg, imm: u8) {
+        assert!(imm <= 0x7F);
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 0x01 } else { 0 };
+        self.code.push(rex);
+        self.code.push(0x83);
+        self.code.push(0xC0 | (r & 7));
+        self.code.push(imm);
+    }
+
+    /// `dec reg` (64-bit)
+    pub fn dec_r(&mut self, reg: Reg) {
+        let r = reg as u8;
+        let rex = 0x48 | if r >= 8 { 0x01 } else { 0 };
+        self.code.push(rex);
+        self.code.push(0xFF);
+        self.code.push(0xC8 | (r & 7));
+    }
+
+    /// Current code offset (used as loop branch target).
+    pub fn label(&self) -> usize {
+        self.code.len()
+    }
+
+    /// `jnz target` (rel32 backward jump)
+    pub fn jnz_to(&mut self, target: usize) {
+        self.code.extend_from_slice(&[0x0F, 0x85]);
+        let next_ip = self.code.len() + 4;
+        let rel = (target as isize - next_ip as isize) as i32;
+        self.code.extend_from_slice(&rel.to_le_bytes());
     }
 
     /// `syscall` (0x0F 0x05)

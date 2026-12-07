@@ -1,7 +1,10 @@
 //! Linux x86_64 OS Personality (System V ABI: rax=nr, args: rdi, rsi, rdx, r10, r8, r9).
 
 use crate::arch::{serial, syscall};
-use crate::core_os::{core_open_file, core_read, core_write, disk, with_kernel, CoreError, SyscallAction};
+use crate::core_os::{
+    compositor, core_open_file, core_read, core_write, disk, with_kernel, CoreError,
+    PersonalityKind, SyscallAction,
+};
 use crate::kprintln;
 use crate::personality::{read_user_cstr, user_slice, user_slice_mut};
 
@@ -12,7 +15,12 @@ const SYS_CLOSE: u64 = 3;
 const SYS_MMAP: u64 = 9;
 const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
+const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
+
+const TRIOS_IOCTL_GFX_CLEAR: u64 = 0x5452_0001;
+const TRIOS_IOCTL_GFX_RECT: u64 = 0x5452_0002;
+const TRIOS_IOCTL_GFX_PRESENT: u64 = 0x5452_0003;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_GETPID: u64 = 39;
 const SYS_EXIT: u64 = 60;
@@ -132,6 +140,37 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
                 Err(_) => EBADF,
             };
             set_ret(res);
+            SyscallAction::Continue
+        }
+        SYS_IOCTL => {
+            let req = frame.rsi;
+            let arg = frame.rdx;
+            let pid = with_kernel(|k| k.procs[slot].pid);
+            match req {
+                TRIOS_IOCTL_GFX_CLEAR => {
+                    compositor::gfx_clear(PersonalityKind::Linux, pid, arg as u32);
+                    set_ret(0);
+                }
+                TRIOS_IOCTL_GFX_RECT => {
+                    let Some(raw) = (unsafe { user_slice(arg, 20) }) else {
+                        set_ret(EFAULT);
+                        return SyscallAction::Continue;
+                    };
+                    let x = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                    let y = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+                    let w = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+                    let h = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+                    let col = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+                    compositor::gfx_fill_rect(PersonalityKind::Linux, pid, x, y, w, h, col);
+                    set_ret(0);
+                }
+                TRIOS_IOCTL_GFX_PRESENT => {
+                    compositor::gfx_present(PersonalityKind::Linux, pid);
+                    set_ret(0);
+                    return SyscallAction::Yield;
+                }
+                _ => set_ret(EINVAL),
+            }
             SyscallAction::Continue
         }
         SYS_WRITEV => {
@@ -279,7 +318,7 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
             };
             copy_cstr_field(&mut uts.sysname, "TriOS");
             copy_cstr_field(&mut uts.nodename, "trios-microkernel");
-            copy_cstr_field(&mut uts.release, "0.5.0-polyglot");
+            copy_cstr_field(&mut uts.release, "0.6.0-polyglot");
             copy_cstr_field(&mut uts.version, "#1 Bare-Metal Rust (Linux+WinNT+Darwin)");
             copy_cstr_field(&mut uts.machine, "x86_64");
             copy_cstr_field(&mut uts.domainname, "(none)");
@@ -288,7 +327,7 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
             }
             if trace {
                 serial::ensure_newline();
-                kprintln!("  \x1b[2m[ABI/Linux  ] syscall #63  sys_uname() -> TriOS 0.5.0-polyglot x86_64\x1b[0m");
+                kprintln!("  \x1b[2m[ABI/Linux  ] syscall #63  sys_uname() -> TriOS 0.6.0-polyglot x86_64\x1b[0m");
             }
             set_ret(0);
             SyscallAction::Continue
