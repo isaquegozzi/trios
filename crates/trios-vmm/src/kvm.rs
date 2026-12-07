@@ -10,6 +10,8 @@ const KVM_CREATE_VM: u64 = 0xae01;
 const KVM_GET_VCPU_MMAP_SIZE: u64 = 0xae04;
 const KVM_GET_SUPPORTED_CPUID: u64 = 0xc008_ae05;
 const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020_ae46;
+const KVM_CREATE_IRQCHIP: u64 = 0xae60;
+const KVM_CREATE_PIT2: u64 = 0x4040_ae77;
 const KVM_CREATE_VCPU: u64 = 0xae41;
 const KVM_RUN: u64 = 0xae80;
 const KVM_GET_REGS: u64 = 0x8090_ae81;
@@ -148,6 +150,12 @@ struct KvmCpuid2 {
     entries: [KvmCpuidEntry2; 128],
 }
 
+#[repr(C)]
+struct KvmPitConfig {
+    flags: u32,
+    pad: [u32; 15],
+}
+
 pub struct Kvm {
     file: File,
 }
@@ -247,6 +255,34 @@ impl Vm {
         self.ram_ptr = ptr;
         self.ram_len = size;
         Ok(unsafe { std::slice::from_raw_parts_mut(ptr, size) })
+    }
+
+    pub fn ram_slice(&self) -> &[u8] {
+        assert!(!self.ram_ptr.is_null());
+        unsafe { std::slice::from_raw_parts(self.ram_ptr, self.ram_len) }
+    }
+
+    /// Creates KVM's in-kernel 8259 PIC + IOAPIC + Local APIC + 8254 PIT for real hardware timer IRQs!
+    pub fn enable_irqchip_and_pit(&self) -> io::Result<()> {
+        let rc = unsafe { ioctl(self.file.as_raw_fd(), KVM_CREATE_IRQCHIP, 0) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let pit = KvmPitConfig {
+            flags: 1, // KVM_PIT_SPEAKER_DUMMY
+            pad: [0; 15],
+        };
+        let rc = unsafe {
+            ioctl(
+                self.file.as_raw_fd(),
+                KVM_CREATE_PIT2,
+                &pit as *const KvmPitConfig,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub fn create_vcpu(&self, id: u64) -> io::Result<Vcpu> {

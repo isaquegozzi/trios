@@ -1,21 +1,27 @@
 use crate::arch::{power, serial};
-use crate::core_os::{self, memory, vfs, with_kernel};
+use crate::core_os::{self, compositor, memory, vfs, with_kernel};
 use crate::initfs::{self, INITFS};
 use crate::loader;
 use crate::{kprint, kprintln};
 
 pub fn run_concurrent_showcase() {
-    with_kernel(|k| k.ipc.clear());
+    with_kernel(|k| {
+        k.ipc.clear();
+        k.total_preemptions = 0;
+    });
+    compositor::reset_desktop();
     let (used_before, total_frames) = memory::stats();
 
     kprintln!("\x1b[1;34m================================================================================\x1b[0m");
-    kprintln!("\x1b[1;37m  DEMO CONCORRENTE: 3 Mundos SIMULTANEOS com CR3 proprio + IPC Bloqueante\x1b[0m");
+    kprintln!("\x1b[1;37m  DEMO PREEMPTIVA: 3 Mundos SIMULTANEOS (CR3 proprio + PIT IRQ0 + IPC Bloqueante)\x1b[0m");
     kprintln!("\x1b[1;34m================================================================================\x1b[0m");
     kprintln!(
         "  Spawning macOS (@0x100000000), Linux (@0x00400000) e Windows (@0x140000000) juntos..."
     );
+    kprintln!(
+        "  (Linux e Windows executam loops CPU-bound SEM yield -> PIT 250Hz força preempcao!)"
+    );
 
-    // Spawn macOS FIRST so it runs first, blocks on empty IPC bus, and yields CPU to Linux & Windows!
     for name in ["macos", "linux", "windows"] {
         if let Some((label, bytes)) = initfs::find_any(name) {
             if let Err(e) = loader::spawn_binary(label, bytes) {
@@ -35,14 +41,18 @@ pub fn run_concurrent_showcase() {
     }
 
     let (used_after, _) = memory::stats();
+    let total_preempts = with_kernel(|k| k.total_preemptions);
     kprintln!();
     kprintln!(
-        "\x1b[1;32m[MEM/AUDIT]\x1b[0m Frames fisicos (4 KiB): antes={} -> depois={} / {} livres ({} vazamentos!)",
+        "\x1b[1;32m[MEM/AUDIT]\x1b[0m Frames fisicos (4 KiB): antes={} -> depois={} / {} livres ({} vazamentos!) | Preempcoes PIT={}",
         used_before,
         used_after,
         total_frames,
-        used_after.saturating_sub(used_before)
+        used_after.saturating_sub(used_before),
+        total_preempts
     );
+    compositor::render_and_flush();
+    kprintln!("\x1b[1;36m[COMPOSITOR]\x1b[0m Desktop unificado 800x500 ARGB renderizado e exportado!");
     kprintln!();
 }
 
@@ -66,10 +76,11 @@ pub fn run_external_binaries() {
             kprintln!();
         }
     }
+    compositor::render_and_flush();
 }
 
 pub fn run_interactive() -> ! {
-    kprintln!("\x1b[1;32mTriOS v0.2 Kernel Shell pronto.\x1b[0m Digite \x1b[1mhelp\x1b[0m (ou \x1b[1mhalt\x1b[0m para sair).");
+    kprintln!("\x1b[1;32mTriOS v0.3 Kernel Shell pronto.\x1b[0m Digite \x1b[1mhelp\x1b[0m (ou \x1b[1mhalt\x1b[0m para sair).");
 
     let mut line = [0u8; 128];
     loop {
@@ -91,6 +102,7 @@ pub fn run_interactive() -> ! {
                 kprintln!("  inspect [nome]         - Inspeciona headers ELF64 / PE32+ / Mach-O");
                 kprintln!("  run <nome|concurrent>  - Executa um binario ou os 3 mundos em concorrencia");
                 kprintln!("  mem                    - Estatisticas do alocador fisico de frames (4 KiB)");
+                kprintln!("  fb                     - Renderiza e exporta o Desktop Unificado 800x500 PNG");
                 kprintln!("  vfs                    - Lista arquivos no VFS unificado");
                 kprintln!("  ipc [clear]            - Mostra ou limpa o barramento IPC compartilhado");
                 kprintln!("  trace <on|off>         - Liga/desliga trace de syscalls por ABI");
@@ -156,6 +168,10 @@ pub fn run_interactive() -> ! {
                     "Alocador Fisico (4 KiB frames): {} usados / {} livres / {} total ({} KiB livres)",
                     used, free, total, free * 4
                 );
+            }
+            "fb" => {
+                compositor::render_and_flush();
+                kprintln!("[COMPOSITOR] Framebuffer 800x500 ARGB renderizado e salvo!");
             }
             "vfs" => {
                 kprintln!("VFS Unificado (acessivel por openat/open nas personalidades):");

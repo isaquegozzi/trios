@@ -1,6 +1,7 @@
 pub mod gdt;
 pub mod idt;
 pub mod paging;
+pub mod pic_pit;
 pub mod power;
 pub mod serial;
 pub mod syscall;

@@ -8,9 +8,9 @@ mod loader;
 mod personality;
 mod shell;
 
-use arch::{gdt, idt, paging, power, serial, syscall};
+use arch::{gdt, idt, paging, pic_pit, power, serial, syscall};
 use core::panic::PanicInfo;
-use core_os::memory;
+use core_os::{compositor, memory};
 use trios_formats::boot::{
     BootInfo, BOOT_FLAG_DEMO_EXIT, BOOT_FLAG_SKIP_SHOWCASE, BOOT_INFO_MAGIC, FRAME_ALLOC_START,
     GUEST_RAM_SIZE,
@@ -47,14 +47,15 @@ pub extern "C" fn _start(boot_info_phys: u64) -> ! {
         }
     };
 
-    // 3. Initialize hardware layers (Serial, GDT+TSS, IDT, 4-level HHDM Paging, SYSCALL+NX MSRs)
+    // 3. Initialize hardware layers (Serial, GDT+TSS, IDT, PIC+PIT tickless timer, 4-level HHDM Paging, SYSCALL+NX MSRs)
     serial::init();
     gdt::init(syscall::kernel_stack_top());
     idt::init();
+    pic_pit::init();
     paging::init();
     syscall::init();
 
-    // 4. Initialize physical 4 KiB frame allocator (48 MiB dynamic pool) & external binaries
+    // 4. Initialize physical 4 KiB frame allocator, unified ARGB compositor, and external binaries
     let alloc_start = if boot.frame_alloc_start != 0 {
         boot.frame_alloc_start
     } else {
@@ -66,20 +67,23 @@ pub extern "C" fn _start(boot_info_phys: u64) -> ! {
         GUEST_RAM_SIZE
     };
     memory::init(alloc_start, alloc_end);
+    compositor::init(boot.fb_phys, boot.fb_width, boot.fb_height, boot.fb_stride, boot.timer_hz);
     initfs::register_external(&boot);
     let (_, total_frames) = memory::stats();
 
     kprintln!();
     kprintln!("\x1b[1;36m  ______     _  ____  _____ \x1b[0m");
-    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.2\x1b[0m — Polyglot Microkernel in Rust");
-    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  CR3 por Processo · W^X/NX · IPC Bloqueante · --exec");
+    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.3\x1b[0m — Polyglot Preemptive Microkernel + Compositor");
+    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  PIT {}Hz IRQ0 · CR3 por Processo · W^X/NX · ARGB 800x500", boot.timer_hz);
     kprintln!("\x1b[1;36m / / / /  / // /_/ /___/ /  \x1b[0m  Mundos: \x1b[32mLinux @0x400000\x1b[0m + \x1b[36mWinNT @0x140000000\x1b[0m + \x1b[35mmacOS @0x100000000\x1b[0m");
     kprintln!("\x1b[1;36m/_/ /_/  /_/ \\____//____/   \x1b[0m");
     kprintln!();
-    kprintln!("[BOOT] GDT + TSS + IDT + SYSCALL/SYSRET + EFER.NXE ativos");
+    kprintln!("[BOOT] GDT + TSS + IDT + 8259 PIC + 8254 PIT ({} Hz) + SYSCALL/SYSRET + NXE ativos", boot.timer_hz);
     kprintln!(
-        "[BOOT] HHDM em 0xFFFF800000000000 | Alocador fisico: {} frames ({} MiB livres)",
-        total_frames,
+        "[BOOT] HHDM 0xFFFF800000000000 | Framebuffer {}x{} ARGB @ {:#x} | Pool: {} MiB livres",
+        boot.fb_width,
+        boot.fb_height,
+        boot.fb_phys,
         (total_frames * 4) / 1024
     );
     if initfs::external_count() > 0 {

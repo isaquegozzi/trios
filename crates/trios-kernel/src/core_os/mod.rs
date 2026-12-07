@@ -1,3 +1,5 @@
+pub mod compositor;
+pub mod font;
 pub mod memory;
 pub mod vfs;
 
@@ -167,6 +169,7 @@ pub struct Process {
     pub mmap_next: u64,
     pub syscalls: u64,
     pub switches: u64,
+    pub preemptions: u64,
     pub handles: [Option<CapabilityHandle>; MAX_HANDLES],
 }
 
@@ -181,8 +184,8 @@ impl Process {
             addr_space: AddressSpace::empty(),
             frame: SyscallFrame {
                 r15: 0, r14: 0, r13: 0, r12: 0, rbp: 0, rbx: 0,
-                r9: 0, r8: 0, r10: 0, rdx: 0, rsi: 0, rdi: 0, rax: 0,
-                user_rip: 0, user_rflags: 0x0002, user_rsp: 0,
+                r11: 0, r10: 0, r9: 0, r8: 0, rdx: 0, rcx: 0, rsi: 0, rdi: 0, rax: 0,
+                user_rip: 0, user_rflags: 0x0202, user_rsp: 0,
             },
             fs_base: 0,
             brk_base: 0,
@@ -190,6 +193,7 @@ impl Process {
             mmap_next: 0x0000_2000_0000_0000,
             syscalls: 0,
             switches: 0,
+            preemptions: 0,
             handles: [None; MAX_HANDLES],
         }
     }
@@ -347,6 +351,7 @@ pub struct KernelCore {
     ready: ReadyQueue,
     pub ipc: IpcBus,
     pub boot_ticks: u64,
+    pub total_preemptions: u64,
 }
 
 static mut KERNEL: KernelCore = KernelCore {
@@ -358,6 +363,7 @@ static mut KERNEL: KernelCore = KernelCore {
     ready: ReadyQueue::new(),
     ipc: IpcBus::new(),
     boot_ticks: 0,
+    total_preemptions: 0,
 };
 
 pub fn with_kernel<R>(f: impl FnOnce(&mut KernelCore) -> R) -> R {
@@ -410,12 +416,13 @@ pub fn spawn_process(
         proc.addr_space = addr_space;
         proc.frame.user_rip = entry_rip;
         proc.frame.user_rsp = user_rsp;
-        proc.frame.user_rflags = 0x0002;
+        proc.frame.user_rflags = 0x0202; // IF=1: hardware PIT timer preemption enabled in Ring 3!
         proc.fs_base = fs_base;
         proc.brk_base = brk_base;
         proc.brk_cur = brk_base;
         proc.init_default_handles();
         k.ready.push(slot);
+        compositor::on_spawn(personality, name, pid, addr_space.pml4_phys, entry_rip);
         Some(pid)
     })
 }
@@ -460,6 +467,9 @@ pub fn core_write(handle: u64, data: &[u8]) -> Result<usize, CoreError> {
         match cap.object {
             ObjectKind::ConsoleOut => {
                 serial::write_bytes(data);
+                let kind = k.procs[slot].personality;
+                let pid = k.procs[slot].pid;
+                compositor::on_console_output(kind, pid, data);
                 Ok(data.len())
             }
             ObjectKind::IpcBus => {
@@ -581,6 +591,7 @@ pub fn run_scheduler() -> i64 {
             };
             p.state = ProcState::Running;
             p.switches += 1;
+            compositor::on_context_switch();
             let show = k.trace_sched && (p.switches > 1 || pending.is_some() || !k.ready.is_empty());
             (p.addr_space.pml4_phys, p.fs_base, pending, show)
         });
@@ -625,6 +636,37 @@ pub fn run_scheduler() -> i64 {
                     last_exit = -11;
                     cleanup_process(slot, -11);
                     break;
+                }
+                TrapReason::TimerTick => {
+                    let should_switch = with_kernel(|k| {
+                        // Only count/switch when another process is waiting, avoiding spurious ticks on solo procs
+                        if k.ready.is_empty() {
+                            return false;
+                        }
+                        k.total_preemptions += 1;
+                        let p = &mut k.procs[slot];
+                        p.preemptions += 1;
+                        let tag = p.personality.tag();
+                        let pid = p.pid;
+                        let rip = p.frame.user_rip;
+                        let p_cnt = p.preemptions;
+                        let kind = p.personality;
+                        compositor::on_preempt(kind, pid);
+                        if k.trace_sched {
+                            serial::ensure_newline();
+                            kprintln!(
+                                "  \x1b[1;31m[IRQ0/PREEMPT]\x1b[0m PIT timer interrompeu {} PID={} em RIP={:#012x} (preempt #{}) -> trocando CR3!",
+                                tag, pid, rip, p_cnt
+                            );
+                        }
+                        p.state = ProcState::Ready;
+                        k.ready.push(slot);
+                        k.active_slot = None;
+                        true
+                    });
+                    if should_switch {
+                        break;
+                    }
                 }
                 TrapReason::Syscall => {
                     let action = crate::personality::handle_syscall(slot);
@@ -716,16 +758,19 @@ fn cleanup_process(slot: usize, exit_code: i64) {
     with_kernel(|k| {
         let p = &mut k.procs[slot];
         let pid = p.pid;
-        let tag = p.personality.tag();
+        let kind = p.personality;
+        let tag = kind.tag();
         let syscalls = p.syscalls;
+        let preempts = p.preemptions;
         let pages = p.addr_space.mapped_user_pages;
         p.addr_space.destroy();
         p.state = ProcState::Free;
         k.active_slot = None;
+        compositor::on_exit(kind, pid, syscalls, exit_code);
         serial::ensure_newline();
         kprintln!(
-            "\x1b[1m<<< [KERNEL]\x1b[0m {} | PID={} finalizado | exit_code={} | syscalls={} | paginas_liberadas={}",
-            tag, pid, exit_code, syscalls, pages
+            "\x1b[1m<<< [KERNEL]\x1b[0m {} | PID={} finalizado | exit_code={} | syscalls={} | preempts={} | paginas_liberadas={}",
+            tag, pid, exit_code, syscalls, preempts, pages
         );
     });
 }

@@ -122,4 +122,24 @@ impl Asm {
     pub fn syscall(&mut self) {
         self.code.extend_from_slice(&[0x0F, 0x05]);
     }
+
+    /// Emits a CPU-bound busy loop using `rcx` (counter) and `r11` (live accumulator)
+    /// with ZERO `yield` syscalls — proves hardware PIT timer IRQ preemption saves/restores
+    /// all 15 GPRs (including `rcx` and `r11`) across CR3 context switches!
+    pub fn emit_busy_loop(&mut self, iterations: u64) {
+        self.mov_imm64(Reg::Rcx, iterations);
+        self.mov_imm64(Reg::R11, 0);
+        let loop_start = self.code.len();
+        // pause (F3 90)
+        self.code.extend_from_slice(&[0xF3, 0x90]);
+        // inc r11 (49 FF C3)
+        self.code.extend_from_slice(&[0x49, 0xFF, 0xC3]);
+        // dec rcx (48 FF C9)
+        self.code.extend_from_slice(&[0x48, 0xFF, 0xC9]);
+        // jnz loop_start (0F 85 rel32)
+        self.code.extend_from_slice(&[0x0F, 0x85]);
+        let next_ip = self.code.len() + 4;
+        let rel = (loop_start as isize - next_ip as isize) as i32;
+        self.code.extend_from_slice(&rel.to_le_bytes());
+    }
 }

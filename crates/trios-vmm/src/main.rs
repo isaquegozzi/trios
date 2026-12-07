@@ -1,4 +1,5 @@
 mod kvm;
+mod png;
 mod tty;
 
 use kvm::{
@@ -13,7 +14,8 @@ use std::process;
 use std::time::Instant;
 use trios_formats::boot::{
     BootInfo, ExtBinaryDesc, BOOT_FLAG_DEMO_EXIT, BOOT_FLAG_SKIP_SHOWCASE, BOOT_INFO_PHYS_ADDR,
-    EXT_BIN_STAGING_BASE, EXT_BIN_STAGING_LIMIT, FRAME_ALLOC_START, GUEST_RAM_SIZE, MAX_EXT_BINS,
+    EXT_BIN_STAGING_BASE, EXT_BIN_STAGING_LIMIT, FB_FLUSH_PORT, FB_HEIGHT, FB_PHYS_ADDR, FB_WIDTH,
+    FRAME_ALLOC_START, GUEST_RAM_SIZE, MAX_EXT_BINS,
 };
 use trios_formats::elf64;
 use tty::{RawTerminalGuard, SerialInput};
@@ -28,7 +30,6 @@ fn write_u64_ram(ram: &mut [u8], addr: u64, val: u64) {
     ram[off..off + 8].copy_from_slice(&val.to_le_bytes());
 }
 
-/// Bootstrap 64-bit identity page tables (32 x 2 MiB = 64 MiB) before `trios-kernel` installs HHDM.
 fn setup_boot_page_tables(ram: &mut [u8]) {
     const PRESENT: u64 = 1 << 0;
     const WRITABLE: u64 = 1 << 1;
@@ -81,7 +82,6 @@ fn configure_long_mode(vcpu: &kvm::Vcpu, entry_rip: u64, boot_info_phys: u64) ->
         padding: 0,
     };
 
-    // AMD-V SVM requires TR present with 64-bit Busy TSS (type=11, s=0) on VMRUN
     let tr_seg = KvmSegment {
         base: 0,
         limit: 0x67,
@@ -130,11 +130,16 @@ fn default_kernel_path() -> PathBuf {
         .join("../trios-kernel/target/x86_64-unknown-none/release/trios-kernel")
 }
 
+fn default_screenshot_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../output/trios_desktop.png")
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut demo_mode = false;
     let mut skip_showcase = false;
     let mut kernel_path = default_kernel_path();
+    let mut screenshot_path = default_screenshot_path();
     let mut exec_paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
@@ -151,6 +156,12 @@ fn main() {
                     process::exit(1);
                 }
             }
+            "--screenshot" => {
+                i += 1;
+                if i < args.len() {
+                    screenshot_path = PathBuf::from(&args[i]);
+                }
+            }
             "--kernel" => {
                 i += 1;
                 if i < args.len() {
@@ -158,11 +169,12 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("TriOS v0.2 KVM Hypervisor (x86_64 hardware-accelerated VMM)");
-                println!("Uso: trios-vmm [--demo] [--exec <binario>]... [--only-exec] [--kernel <elf>]");
-                println!("  --demo         Executa a demo / binarios --exec e encerra automaticamente");
-                println!("  --exec <path>  Carrega um binario ELF64 / PE32+ / Mach-O do host no TriOS");
-                println!("  --only-exec    Pula a demo interna e executa apenas os binarios de --exec");
+                println!("TriOS v0.3 KVM Hypervisor (IRQCHIP + PIT2 + 800x500 ARGB Framebuffer)");
+                println!("Uso: trios-vmm [--demo] [--exec <binario>]... [--only-exec] [--screenshot <png>]");
+                println!("  --demo             Executa a demo preemptiva / --exec e encerra");
+                println!("  --exec <path>      Carrega um binario ELF64 / PE32+ / Mach-O do host");
+                println!("  --only-exec        Pula a demo interna e executa apenas os binarios de --exec");
+                println!("  --screenshot <png> Caminho do PNG exportado pelo compositor (padrao: output/trios_desktop.png)");
                 return;
             }
             other => {
@@ -197,6 +209,9 @@ fn main() {
         process::exit(1);
     });
     let mut vm = kvm.create_vm().expect("KVM_CREATE_VM failed");
+    vm.enable_irqchip_and_pit()
+        .expect("KVM_CREATE_IRQCHIP / KVM_CREATE_PIT2 failed");
+
     let ram = vm
         .allocate_ram(GUEST_RAM_SIZE as usize)
         .expect("Failed to allocate 64 MiB guest RAM");
@@ -205,12 +220,7 @@ fn main() {
     for seg in parsed.segments() {
         let dst_start = seg.vaddr as usize;
         let dst_end = dst_start + seg.mem_size;
-        assert!(
-            dst_end <= ram.len(),
-            "Kernel segment {:#x}..{:#x} exceeds guest RAM",
-            dst_start,
-            dst_end
-        );
+        assert!(dst_end <= ram.len(), "Kernel segment exceeds guest RAM");
         ram[dst_start..dst_start + seg.file_size]
             .copy_from_slice(&kernel_bytes[seg.file_offset..seg.file_offset + seg.file_size]);
         if seg.mem_size > seg.file_size {
@@ -218,11 +228,16 @@ fn main() {
         }
     }
 
-    // 2. Stage external binaries (--exec) into 0x0080_0000..0x00FF_FFFF and populate BootInfo
+    // 2. Stage external binaries (--exec) into 0x0080_0000..0x00C0_0000 & populate BootInfo
     let mut boot_info = BootInfo::empty();
     boot_info.total_ram = GUEST_RAM_SIZE;
     boot_info.frame_alloc_start = FRAME_ALLOC_START;
     boot_info.frame_alloc_end = GUEST_RAM_SIZE;
+    boot_info.fb_phys = FB_PHYS_ADDR;
+    boot_info.fb_width = FB_WIDTH;
+    boot_info.fb_height = FB_HEIGHT;
+    boot_info.fb_stride = FB_WIDTH;
+    boot_info.timer_hz = 250;
     if demo_mode {
         boot_info.flags |= BOOT_FLAG_DEMO_EXIT;
     }
@@ -238,7 +253,7 @@ fn main() {
         });
         let aligned_len = ((bytes.len() as u64) + 0xFFF) & !0xFFF;
         if stage_cursor + aligned_len > EXT_BIN_STAGING_LIMIT {
-            eprintln!("[VMM] Binarios --exec excedem area de staging de 8 MiB.");
+            eprintln!("[VMM] Binarios --exec excedem area de staging de 4 MiB.");
             process::exit(1);
         }
         let dst = stage_cursor as usize;
@@ -262,7 +277,6 @@ fn main() {
         stage_cursor += aligned_len.max(0x1000);
     }
 
-    // Write BootInfo struct at physical 0x0001_0000
     let bi_bytes = unsafe {
         std::slice::from_raw_parts(
             (&boot_info as *const BootInfo) as *const u8,
@@ -279,10 +293,8 @@ fn main() {
         .expect("Failed to configure x86_64 Long Mode on vCPU");
 
     eprintln!(
-        "\x1b[2m[TriOS-VMM] KVM/AMD-V ativo | RAM=64MiB | Kernel={} ({}B) | ExtBins={}\x1b[0m",
-        kernel_path.display(),
-        kernel_bytes.len(),
-        boot_info.ext_bin_count
+        "\x1b[2m[TriOS-VMM] KVM/AMD-V + IRQCHIP + PIT2 | RAM=64MiB | FB={}x{} | ExtBins={}\x1b[0m",
+        FB_WIDTH, FB_HEIGHT, boot_info.ext_bin_count
     );
 
     let _tty_guard = if !demo_mode {
@@ -324,6 +336,25 @@ fn main() {
                     }
                     (0x3F9..=0x3FF, KVM_EXIT_IO_IN) => data[0] = 0,
                     (0x3F9..=0x3FF, KVM_EXIT_IO_OUT) => {}
+                    // Framebuffer flush hypercall (port 0xF5) -> export 800x500 ARGB PNG!
+                    (p, KVM_EXIT_IO_OUT) if p == FB_FLUSH_PORT => {
+                        let fb_start = FB_PHYS_ADDR as usize;
+                        let fb_len = (FB_WIDTH as usize) * (FB_HEIGHT as usize) * 4;
+                        let fb_bytes = &vm.ram_slice()[fb_start..fb_start + fb_len];
+                        match png::write_argb_png(&screenshot_path, FB_WIDTH, FB_HEIGHT, fb_bytes) {
+                            Ok(()) => {
+                                let _ = stdout.flush();
+                                eprintln!(
+                                    "\x1b[2m[TriOS-VMM] Framebuffer exportado -> {} ({}x{} PNG)\x1b[0m",
+                                    screenshot_path.display(),
+                                    FB_WIDTH,
+                                    FB_HEIGHT
+                                );
+                            }
+                            Err(e) => eprintln!("[TriOS-VMM] Erro ao salvar PNG: {e}"),
+                        }
+                    }
+                    // Clean shutdown port (0xF4)
                     (0xF4, KVM_EXIT_IO_OUT) => {
                         let code = data[0];
                         let elapsed = boot_start.elapsed();

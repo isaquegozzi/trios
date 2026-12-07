@@ -1,4 +1,4 @@
-use crate::arch::{gdt, paging, rdmsr, wrmsr};
+use crate::arch::{gdt, paging, pic_pit, rdmsr, wrmsr};
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
@@ -11,8 +11,9 @@ const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 const EFER_SCE: u64 = 1 << 0;
 const EFER_NXE: u64 = 1 << 11;
 
-/// Full Ring-3 register context saved/restored across every SYSCALL and context switch.
-/// Field offsets MUST match the naked assembly below (`0, 8, 16, ..., 120`).
+/// Full Ring-3 register context (18 qwords = 144 bytes) saved/restored across SYSCALL
+/// AND preemptive hardware timer IRQs (preserves ALL 15 GPRs including `rcx` & `r11`!).
+/// Field offsets MUST match the naked assembly in `syscall.rs` and `idt.rs`!
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SyscallFrame {
@@ -22,22 +23,25 @@ pub struct SyscallFrame {
     pub r12: u64,         // 24
     pub rbp: u64,         // 32
     pub rbx: u64,         // 40
-    pub r9: u64,          // 48
-    pub r8: u64,          // 56
-    pub r10: u64,         // 64
-    pub rdx: u64,         // 72
-    pub rsi: u64,         // 80
-    pub rdi: u64,         // 88
-    pub rax: u64,         // 96
-    pub user_rip: u64,    // 104
-    pub user_rflags: u64, // 112
-    pub user_rsp: u64,    // 120
+    pub r11: u64,         // 48
+    pub r10: u64,         // 56
+    pub r9: u64,          // 64
+    pub r8: u64,          // 72
+    pub rdx: u64,         // 80
+    pub rcx: u64,         // 88
+    pub rsi: u64,         // 96
+    pub rdi: u64,         // 104
+    pub rax: u64,         // 112
+    pub user_rip: u64,    // 120
+    pub user_rflags: u64, // 128
+    pub user_rsp: u64,    // 136
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrapReason {
     Syscall,
     UserFault,
+    TimerTick,
 }
 
 #[repr(C, align(16))]
@@ -46,14 +50,14 @@ struct SyscallStack([u8; 32768]);
 static mut KERNEL_SYSCALL_STACK: SyscallStack = SyscallStack([0; 32768]);
 
 #[repr(C)]
-struct CpuControl {
-    kernel_syscall_rsp: u64, // offset 0
-    user_rsp_scratch: u64,   // offset 8
-    saved_kernel_rsp: u64,   // offset 16
-    active_frame_ptr: u64,   // offset 24
+pub struct CpuControl {
+    pub kernel_syscall_rsp: u64, // offset 0
+    pub user_rsp_scratch: u64,   // offset 8
+    pub saved_kernel_rsp: u64,   // offset 16
+    pub active_frame_ptr: u64,   // offset 24
 }
 
-static mut CPU_CONTROL: CpuControl = CpuControl {
+pub static mut CPU_CONTROL: CpuControl = CpuControl {
     kernel_syscall_rsp: 0,
     user_rsp_scratch: 0,
     saved_kernel_rsp: 0,
@@ -80,13 +84,11 @@ pub fn init() {
         let efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, efer | EFER_SCE | EFER_NXE);
 
-        // STAR[47:32] = 0x08 (Kernel CS -> SS=0x10)
-        // STAR[63:48] = 0x10 (SYSRET 64-bit -> SS=0x18|3=0x1B, CS=0x20|3=0x23)
         let star: u64 = ((0x0010u64) << 48) | ((0x0008u64) << 32);
         wrmsr(MSR_STAR, star);
 
         wrmsr(MSR_LSTAR, syscall_entry as *const () as u64);
-        wrmsr(MSR_SFMASK, 0x0000_0000_0000_4700);
+        wrmsr(MSR_SFMASK, 0x0000_0000_0000_4700); // Mask TF | IF | DF | AC on SYSCALL entry
 
         wrmsr(MSR_FS_BASE, 0);
         wrmsr(MSR_GS_BASE, 0);
@@ -94,16 +96,19 @@ pub fn init() {
     }
 }
 
-/// Loads `cr3` and `fs_base`, drops to Ring 3 restoring `frame`, and runs until
-/// the next `SYSCALL` or Ring-3 hardware fault. Returns with `frame` updated and `cr3` active.
+/// Loads `cr3` and `fs_base`, arms a fresh tickless PIT one-shot quantum, drops to Ring 3
+/// restoring full `frame` (with `IF=1`), and runs until `SYSCALL`, hardware `TimerTick`, or fault.
 pub fn run_to_trap(frame: &mut SyscallFrame, cr3: u64, fs_base: u64) -> TrapReason {
+    frame.user_rflags = (frame.user_rflags | 0x0202) & !0x3000;
     paging::load_cr3(cr3);
     set_fs_base(fs_base);
+    pic_pit::arm_oneshot_ms(pic_pit::QUANTUM_MS);
     let rc = unsafe { run_to_trap_raw(frame as *mut SyscallFrame) };
-    if rc == 0 {
-        TrapReason::Syscall
-    } else {
-        TrapReason::UserFault
+    pic_pit::disarm();
+    match rc {
+        0 => TrapReason::Syscall,
+        2 => TrapReason::TimerTick,
+        _ => TrapReason::UserFault,
     }
 }
 
@@ -118,32 +123,32 @@ unsafe extern "C" fn run_to_trap_raw(frame: *mut SyscallFrame) -> u64 {
         "push r15",
 
         "lea rax, [rip + {cpu_ctrl}]",
-        "mov [rax + 16], rsp",      // saved_kernel_rsp
-        "mov [rax + 24], rdi",      // active_frame_ptr = &mut SyscallFrame
+        "mov [rax + 16], rsp",        // saved_kernel_rsp
+        "mov [rax + 24], rdi",        // active_frame_ptr = &mut SyscallFrame
 
         // Build hardware Ring-3 iretq frame from SyscallFrame
-        "push 0x1B",                // User SS (USER_DS = 0x18 | 3)
-        "push qword ptr [rdi + 120]", // user_rsp
-        "push qword ptr [rdi + 112]", // user_rflags
-        "push 0x23",                // User CS (USER_CS = 0x20 | 3)
-        "push qword ptr [rdi + 104]", // user_rip
+        "push 0x1B",                  // User SS (USER_DS = 0x18 | 3)
+        "push qword ptr [rdi + 136]", // user_rsp
+        "push qword ptr [rdi + 128]", // user_rflags (IF=1 enables hardware timer preemption!)
+        "push 0x23",                  // User CS (USER_CS = 0x20 | 3)
+        "push qword ptr [rdi + 120]", // user_rip
 
-        // Restore all Ring-3 GPRs (restore rdi last)
+        // Restore ALL 15 Ring-3 GPRs including rcx & r11 (restore rdi LAST!)
         "mov r15, [rdi + 0]",
         "mov r14, [rdi + 8]",
         "mov r13, [rdi + 16]",
         "mov r12, [rdi + 24]",
         "mov rbp, [rdi + 32]",
         "mov rbx, [rdi + 40]",
-        "mov r9,  [rdi + 48]",
-        "mov r8,  [rdi + 56]",
-        "mov r10, [rdi + 64]",
-        "mov rdx, [rdi + 72]",
-        "mov rsi, [rdi + 80]",
-        "mov rax, [rdi + 96]",
-        "xor rcx, rcx",
-        "xor r11, r11",
-        "mov rdi, [rdi + 88]",
+        "mov r11, [rdi + 48]",
+        "mov r10, [rdi + 56]",
+        "mov r9,  [rdi + 64]",
+        "mov r8,  [rdi + 72]",
+        "mov rdx, [rdi + 80]",
+        "mov rcx, [rdi + 88]",
+        "mov rsi, [rdi + 96]",
+        "mov rax, [rdi + 112]",
+        "mov rdi, [rdi + 104]",
         "iretq",
         cpu_ctrl = sym CPU_CONTROL,
     );
@@ -153,8 +158,8 @@ unsafe extern "C" fn run_to_trap_raw(frame: *mut SyscallFrame) -> u64 {
 unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
         "swapgs",
-        "mov gs:[8], rsp",          // Save Ring-3 user_rsp
-        "mov rsp, gs:[24]",         // rsp = active_frame_ptr (&mut SyscallFrame)
+        "mov gs:[8], rsp",            // Save Ring-3 user_rsp
+        "mov rsp, gs:[24]",           // rsp = active_frame_ptr (&mut SyscallFrame)
 
         "mov [rsp + 0],   r15",
         "mov [rsp + 8],   r14",
@@ -162,21 +167,23 @@ unsafe extern "C" fn syscall_entry() {
         "mov [rsp + 24],  r12",
         "mov [rsp + 32],  rbp",
         "mov [rsp + 40],  rbx",
-        "mov [rsp + 48],  r9",
-        "mov [rsp + 56],  r8",
-        "mov [rsp + 64],  r10",
-        "mov [rsp + 72],  rdx",
-        "mov [rsp + 80],  rsi",
-        "mov [rsp + 88],  rdi",
-        "mov [rsp + 96],  rax",
-        "mov [rsp + 104], rcx",     // user_rip saved by SYSCALL hardware
-        "mov [rsp + 112], r11",     // user_rflags saved by SYSCALL hardware
+        "mov [rsp + 48],  r11",       // (caller-clobbered by SYSCALL)
+        "mov [rsp + 56],  r10",
+        "mov [rsp + 64],  r9",
+        "mov [rsp + 72],  r8",
+        "mov [rsp + 80],  rdx",
+        "mov [rsp + 88],  rcx",       // (caller-clobbered by SYSCALL)
+        "mov [rsp + 96],  rsi",
+        "mov [rsp + 104], rdi",
+        "mov [rsp + 112], rax",
+        "mov [rsp + 120], rcx",       // user_rip saved by SYSCALL hardware
+        "mov [rsp + 128], r11",       // user_rflags saved by SYSCALL hardware
         "mov rax, gs:[8]",
-        "mov [rsp + 120], rax",     // user_rsp
+        "mov [rsp + 136], rax",       // user_rsp
 
         // Return straight to Rust scheduler with TrapReason::Syscall (0)
-        "mov rsp, gs:[16]",         // Restore saved_kernel_rsp
-        "swapgs",                   // Restore GS_BASE=0, KERNEL_GS_BASE=&CPU_CONTROL
+        "mov rsp, gs:[16]",
+        "swapgs",
         "xor eax, eax",
         "pop r15",
         "pop r14",
@@ -188,8 +195,7 @@ unsafe extern "C" fn syscall_entry() {
     );
 }
 
-/// Called from IDT exception handler when Ring 3 faults (`#PF`/`#GP`/`#UD`).
-/// Unwinds cleanly back to `run_to_trap` with `TrapReason::UserFault (1)` without touching `swapgs`.
+/// Unwinds cleanly back to `run_to_trap` with `TrapReason::UserFault (1)` (no swapgs).
 #[unsafe(naked)]
 pub unsafe extern "C" fn abort_to_scheduler() -> ! {
     core::arch::naked_asm!(

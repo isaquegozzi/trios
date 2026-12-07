@@ -1,9 +1,16 @@
-//! Shared bare-metal boot protocol between `trios-vmm` and `trios-kernel`.
+//! Shared bare-metal boot protocol between `trios-vmm` and `trios-kernel` (v0.3).
 
-pub const BOOT_INFO_MAGIC: u64 = 0x5452_494F_5330_3032; // "TRIOS002"
+pub const BOOT_INFO_MAGIC: u64 = 0x5452_494F_5330_3033; // "TRIOS003"
 pub const BOOT_INFO_PHYS_ADDR: u64 = 0x0001_0000;
+
 pub const EXT_BIN_STAGING_BASE: u64 = 0x0080_0000;
-pub const EXT_BIN_STAGING_LIMIT: u64 = 0x0100_0000; // 8 MiB staging area for --exec binaries
+pub const EXT_BIN_STAGING_LIMIT: u64 = 0x00C0_0000; // 4 MiB staging for --exec binaries
+
+pub const FB_PHYS_ADDR: u64 = 0x00C0_0000; // 2 MiB linear 32-bit ARGB framebuffer (0xC00000..0xE00000)
+pub const FB_WIDTH: u32 = 800;
+pub const FB_HEIGHT: u32 = 500;
+pub const FB_FLUSH_PORT: u16 = 0xF5;
+
 pub const FRAME_ALLOC_START: u64 = 0x0100_0000; // 16 MiB
 pub const GUEST_RAM_SIZE: u64 = 0x0400_0000; // 64 MiB
 
@@ -47,6 +54,11 @@ pub struct BootInfo {
     pub total_ram: u64,
     pub frame_alloc_start: u64,
     pub frame_alloc_end: u64,
+    pub fb_phys: u64,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_stride: u32,
+    pub timer_hz: u32,
     pub ext_bin_count: u32,
     pub _pad: u32,
     pub ext_bins: [ExtBinaryDesc; MAX_EXT_BINS],
@@ -60,6 +72,11 @@ impl BootInfo {
             total_ram: GUEST_RAM_SIZE,
             frame_alloc_start: FRAME_ALLOC_START,
             frame_alloc_end: GUEST_RAM_SIZE,
+            fb_phys: FB_PHYS_ADDR,
+            fb_width: FB_WIDTH,
+            fb_height: FB_HEIGHT,
+            fb_stride: FB_WIDTH,
+            timer_hz: 250,
             ext_bin_count: 0,
             _pad: 0,
             ext_bins: [ExtBinaryDesc::empty(); MAX_EXT_BINS],
