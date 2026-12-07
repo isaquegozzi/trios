@@ -1,0 +1,7 @@
+[package]
+name = "trios-payloads"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+trios-formats = { path = "../trios-formats", features = ["alloc"] }

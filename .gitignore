@@ -1,0 +1,5 @@
+/target/
+/crates/trios-kernel/target/
+**/*.rs.bk
+*.swp
+.DS_Store

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/trios-formats",
+    "crates/trios-payloads",
+    "crates/trios-vmm",
+]
+exclude = [
+    "crates/trios-kernel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

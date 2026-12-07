@@ -1,0 +1,7 @@
+[package]
+name = "trios-vmm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+trios-formats = { path = "../trios-formats" }
