@@ -348,13 +348,28 @@ fn main() {
     };
     let mut serial_in = SerialInput::new();
     let mut stdout = io::stdout();
+    let mut tx_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut last_gui_poll = Instant::now();
+
+    let flush_tx = |buf: &mut Vec<u8>, out: &mut io::Stdout| {
+        if !buf.is_empty() {
+            let _ = out.write_all(buf);
+            let _ = out.flush();
+            buf.clear();
+        }
+    };
 
     loop {
         if let Some(ref win) = gui_window {
-            if win.poll_should_quit() {
-                drop(_tty_guard);
-                eprintln!("\x1b[2m[TriOS-VMM] Janela SDL3 fechada pelo usuario.\x1b[0m");
-                process::exit(0);
+            // Poll Wayland/SDL3 events at ~30 Hz (never on every serial byte!)
+            if last_gui_poll.elapsed() >= Duration::from_millis(33) {
+                last_gui_poll = Instant::now();
+                if win.poll_should_quit() {
+                    flush_tx(&mut tx_buf, &mut stdout);
+                    drop(_tty_guard);
+                    eprintln!("\x1b[2m[TriOS-VMM] Janela SDL3 fechada pelo usuario.\x1b[0m");
+                    process::exit(0);
+                }
             }
         }
 
@@ -362,6 +377,7 @@ fn main() {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
+                flush_tx(&mut tx_buf, &mut stdout);
                 eprintln!("[TriOS-VMM] Erro em KVM_RUN: {e}");
                 process::exit(1);
             }
@@ -373,13 +389,18 @@ fn main() {
                 let data = vcpu.io_data_mut(io_ev.data_offset, io_ev.size as usize);
                 match (io_ev.port, io_ev.direction) {
                     (0x3F8, KVM_EXIT_IO_OUT) => {
-                        let _ = stdout.write_all(&data[..1]);
-                        let _ = stdout.flush();
+                        let ch = data[0];
+                        tx_buf.push(ch);
+                        if ch == b'\n' || tx_buf.len() >= 128 {
+                            flush_tx(&mut tx_buf, &mut stdout);
+                        }
                     }
                     (0x3F8, KVM_EXIT_IO_IN) => {
                         data[0] = serial_in.pop_byte();
                     }
                     (0x3FD, KVM_EXIT_IO_IN) => {
+                        // Flush any partial prompt (e.g. `trios:ring0> `) before waiting for input
+                        flush_tx(&mut tx_buf, &mut stdout);
                         let mut lsr = 0x60u8;
                         if !demo_mode && serial_in.poll_bytes(15) {
                             lsr |= 0x01;
@@ -394,6 +415,7 @@ fn main() {
                     }
                     // Framebuffer flush hypercall (port 0xF5) -> export PNG + present live SDL3 window!
                     (p, KVM_EXIT_IO_OUT) if p == FB_FLUSH_PORT => {
+                        flush_tx(&mut tx_buf, &mut stdout);
                         let fb_start = FB_PHYS_ADDR as usize;
                         let fb_len = (FB_WIDTH as usize) * (FB_HEIGHT as usize) * 4;
                         let fb_bytes = &vm.ram_slice()[fb_start..fb_start + fb_len];
@@ -402,7 +424,6 @@ fn main() {
                         }
                         match png::write_argb_png(&screenshot_path, FB_WIDTH, FB_HEIGHT, fb_bytes) {
                             Ok(()) => {
-                                let _ = stdout.flush();
                                 eprintln!(
                                     "\x1b[2m[TriOS-VMM] Framebuffer exportado -> {} ({}x{} PNG)\x1b[0m",
                                     screenshot_path.display(),
@@ -417,7 +438,7 @@ fn main() {
                     (0xF4, KVM_EXIT_IO_OUT) => {
                         let code = data[0];
                         let elapsed = boot_start.elapsed();
-                        let _ = stdout.flush();
+                        flush_tx(&mut tx_buf, &mut stdout);
                         drop(_tty_guard);
                         eprintln!(
                             "\x1b[2m[TriOS-VMM] VM encerrada (exit_code={code}) em {:.2} ms.\x1b[0m",

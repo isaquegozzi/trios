@@ -1,8 +1,9 @@
 //! 8259A PIC remapping (IRQ 0..15 -> IDT vectors 32..47) and tickless 8254 PIT Mode 0 One-Shot timer.
 //!
-//! Arming a fresh hardware one-shot quantum right before entering Ring 3 guarantees:
-//! - Zero interrupt livelock while Ring 0 prints verbose serial logs (`IF=0`),
-//! - Exact hardware preemption (IRQ 0 -> Vector 32) whenever a Ring-3 process exceeds its quantum!
+//! Guarantees zero stale IRR and zero interrupt livelock under KVM:
+//! - `disarm()` writes a full lobyte+hibyte reload to port 0x40 so KVM's `pit_load_count()` cancels
+//!   any active `hrtimer` immediately.
+//! - `arm_oneshot_ms()` resets Master PIC IRR/ISR cleanly before loading the fresh one-shot quantum.
 
 use crate::arch::outb;
 
@@ -16,54 +17,52 @@ const PIT_CMD: u16 = 0x43;
 const PIT_TICKS_PER_MS: u32 = 1193; // 1,193,182 Hz / 1000
 
 pub const TIMER_IRQ_VECTOR: usize = 32;
-pub const QUANTUM_MS: u32 = 6; // 6 ms preemptive hardware timeslice
+pub const QUANTUM_MS: u32 = 8; // 8 ms preemptive hardware timeslice
 
-/// Remaps 8259 PIC IRQs away from CPU exceptions (0..31) to vectors 32..47
-/// and keeps PIT Channel 0 disarmed until the scheduler enters Ring 3.
-pub fn init() {
+fn reset_pics(master_mask: u8) {
     unsafe {
-        // ICW1: start initialization in cascade mode
+        // ICW1..ICW4 clears IRR and ISR completely in KVM's in-kernel 8259 PIC
         outb(PIC1_CMD, 0x11);
         outb(PIC2_CMD, 0x11);
-        // ICW2: vector offsets (Master -> 32, Slave -> 40)
         outb(PIC1_DATA, 32);
         outb(PIC2_DATA, 40);
-        // ICW3: cascade identity
         outb(PIC1_DATA, 0x04);
         outb(PIC2_DATA, 0x02);
-        // ICW4: 8086 mode
         outb(PIC1_DATA, 0x01);
         outb(PIC2_DATA, 0x01);
-
-        // Mask all IRQs initially; IRQ 0 is unmasked when arming a Ring-3 quantum
-        outb(PIC1_DATA, 0xFF);
+        outb(PIC1_DATA, master_mask);
         outb(PIC2_DATA, 0xFF);
-
-        // Put PIT Channel 0 into Mode 0 (one-shot) without reload -> halted/disarmed
-        outb(PIT_CMD, 0x30);
     }
 }
 
-/// Arms a single hardware one-shot timer IRQ 0 firing after `ms` milliseconds (1..=50 ms).
+pub fn init() {
+    reset_pics(0xFF);
+    disarm();
+}
+
+/// Arms a single hardware one-shot timer IRQ 0 firing after `ms` milliseconds (1..=50 ms),
+/// clearing any stale latched PIC IRR first so Ring 3 always gets its full quantum!
 pub fn arm_oneshot_ms(ms: u32) {
     let clamped = ms.clamp(1, 50);
     let divisor = (clamped * PIT_TICKS_PER_MS).clamp(100, 65535) as u16;
     unsafe {
-        // Clear any stale EOI and program Mode 0 (Interrupt on Terminal Count)
-        outb(PIC1_CMD, 0x20);
+        // 1. Reset Master PIC (clears any stale IRR bit 0) with IRQ 0 still masked
+        reset_pics(0xFF);
+        // 2. Program PIT Mode 0 + full lobyte/hibyte (cancels any prior KVM hrtimer and starts fresh)
         outb(PIT_CMD, 0x30);
         outb(PIT_CH0_DATA, (divisor & 0xFF) as u8);
         outb(PIT_CH0_DATA, (divisor >> 8) as u8);
-        // Unmask ONLY IRQ 0 (PIT Timer)
+        // 3. Unmask ONLY IRQ 0 right before entering Ring 3
         outb(PIC1_DATA, 0xFE);
     }
 }
 
-/// Disarms the PIT one-shot timer and masks IRQ 0 while executing in Ring 0.
+/// Masks IRQ 0 and writes a full max-length one-shot reload so KVM cancels the old `hrtimer`.
 pub fn disarm() {
     unsafe {
         outb(PIC1_DATA, 0xFF);
         outb(PIT_CMD, 0x30);
-        outb(PIC1_CMD, 0x20);
+        outb(PIT_CH0_DATA, 0xFF);
+        outb(PIT_CH0_DATA, 0xFF);
     }
 }
