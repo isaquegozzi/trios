@@ -18,10 +18,11 @@ use std::process;
 use std::thread;
 use std::time::{Duration, Instant};
 use trios_formats::boot::{
-    BootInfo, ExtBinaryDesc, BOOT_FLAG_DEMO_EXIT, BOOT_FLAG_SKIP_SHOWCASE, BOOT_INFO_PHYS_ADDR,
-    DISK_CMD_PHYS_ADDR, DISK_DMA_BUF_PHYS_ADDR, DISK_DOORBELL_PORT, EXT_BIN_STAGING_BASE,
-    EXT_BIN_STAGING_LIMIT, FB_FLUSH_PORT, FB_HEIGHT, FB_PHYS_ADDR, FB_WIDTH, FRAME_ALLOC_START,
-    GUEST_RAM_SIZE, MAX_EXT_BINS,
+    BootInfo, ExtBinaryDesc, InputEvent, InputRing, BOOT_FLAG_DEMO_EXIT, BOOT_FLAG_SKIP_SHOWCASE,
+    BOOT_INFO_PHYS_ADDR, DISK_CMD_PHYS_ADDR, DISK_DMA_BUF_PHYS_ADDR, DISK_DOORBELL_PORT,
+    EXT_BIN_STAGING_BASE, EXT_BIN_STAGING_LIMIT, FB_FLUSH_PORT, FB_HEIGHT, FB_PHYS_ADDR, FB_WIDTH,
+    FRAME_ALLOC_START, GUEST_RAM_SIZE, INPUT_POLL_PORT, INPUT_RING_CAP, INPUT_RING_PHYS_ADDR,
+    MAX_EXT_BINS,
 };
 use trios_formats::elf64;
 use tty::{RawTerminalGuard, SerialInput};
@@ -230,7 +231,7 @@ fn main() {
     });
 
     let gui_window = if enable_gui {
-        match LiveWindow::open(FB_WIDTH, FB_HEIGHT, "TriOS v0.4 — Polyglot Bare-Metal Desktop") {
+        match LiveWindow::open(FB_WIDTH, FB_HEIGHT, "TriOS v0.5 — Interactive Polyglot Desktop") {
             Ok(w) => Some(w),
             Err(e) => {
                 eprintln!("[TriOS-VMM] Aviso --gui: {e} (continuando headless)");
@@ -279,6 +280,7 @@ fn main() {
     boot_info.disk_cmd_phys = DISK_CMD_PHYS_ADDR;
     boot_info.disk_dma_phys = DISK_DMA_BUF_PHYS_ADDR;
     boot_info.disk_sectors = vdisk.sectors();
+    boot_info.input_ring_phys = INPUT_RING_PHYS_ADDR;
     if demo_mode {
         boot_info.flags |= BOOT_FLAG_DEMO_EXIT;
     }
@@ -349,6 +351,7 @@ fn main() {
     let mut serial_in = SerialInput::new();
     let mut stdout = io::stdout();
     let mut tx_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut pending_gui_events: Vec<InputEvent> = Vec::with_capacity(32);
     let mut last_gui_poll = Instant::now();
 
     let flush_tx = |buf: &mut Vec<u8>, out: &mut io::Stdout| {
@@ -359,16 +362,45 @@ fn main() {
         }
     };
 
+    let push_events_to_ring = |ram: &mut [u8], events: &mut Vec<InputEvent>| -> bool {
+        if events.is_empty() {
+            return false;
+        }
+        let ring_off = INPUT_RING_PHYS_ADDR as usize;
+        let ring = unsafe { &mut *(ram.as_mut_ptr().add(ring_off) as *mut InputRing) };
+        let mut pushed = false;
+        for ev in events.drain(..) {
+            let next_w = ring.write_idx.wrapping_add(1);
+            if next_w.wrapping_sub(ring.read_idx) <= INPUT_RING_CAP as u32 {
+                let slot = (ring.write_idx as usize) % INPUT_RING_CAP;
+                ring.events[slot] = ev;
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                ring.write_idx = next_w;
+                pushed = true;
+            }
+        }
+        pushed
+    };
+
+    let ring_has_events = |ram: &[u8]| -> bool {
+        let ring_off = INPUT_RING_PHYS_ADDR as usize;
+        let ring = unsafe { &*(ram.as_ptr().add(ring_off) as *const InputRing) };
+        ring.write_idx != ring.read_idx
+    };
+
     loop {
         if let Some(ref win) = gui_window {
-            // Poll Wayland/SDL3 events at ~30 Hz (never on every serial byte!)
+            // Poll Wayland/SDL3 events at ~30 Hz during active execution (never per serial byte!)
             if last_gui_poll.elapsed() >= Duration::from_millis(33) {
                 last_gui_poll = Instant::now();
-                if win.poll_should_quit() {
+                if win.poll_events(&mut pending_gui_events) {
                     flush_tx(&mut tx_buf, &mut stdout);
                     drop(_tty_guard);
                     eprintln!("\x1b[2m[TriOS-VMM] Janela SDL3 fechada pelo usuario.\x1b[0m");
                     process::exit(0);
+                }
+                if !pending_gui_events.is_empty() {
+                    push_events_to_ring(vm.ram_slice_mut(), &mut pending_gui_events);
                 }
             }
         }
@@ -413,25 +445,54 @@ fn main() {
                     (p, KVM_EXIT_IO_OUT) if p == DISK_DOORBELL_PORT => {
                         vdisk.handle_doorbell(vm.ram_slice_mut());
                     }
-                    // Framebuffer flush hypercall (port 0xF5) -> export PNG + present live SDL3 window!
-                    (p, KVM_EXIT_IO_OUT) if p == FB_FLUSH_PORT => {
+                    // TriInput unified idle poll (port 0xF7): sleeps up to 8ms waiting for GUI or stdin
+                    (p, KVM_EXIT_IO_IN) if p == INPUT_POLL_PORT => {
                         flush_tx(&mut tx_buf, &mut stdout);
+                        if let Some(ref win) = gui_window {
+                            last_gui_poll = Instant::now();
+                            if win.poll_events(&mut pending_gui_events) {
+                                drop(_tty_guard);
+                                eprintln!("\x1b[2m[TriOS-VMM] Janela SDL3 fechada pelo usuario.\x1b[0m");
+                                process::exit(0);
+                            }
+                            if !pending_gui_events.is_empty() {
+                                push_events_to_ring(vm.ram_slice_mut(), &mut pending_gui_events);
+                            }
+                        }
+                        let mut mask = 0u8;
+                        if ring_has_events(vm.ram_slice()) {
+                            mask |= 1;
+                        }
+                        let poll_ms = if mask != 0 { 0 } else { 8 };
+                        if !demo_mode && serial_in.poll_bytes(poll_ms) {
+                            mask |= 2;
+                        }
+                        data[0] = mask;
+                    }
+                    // Framebuffer flush hypercall (port 0xF5):
+                    //   val == 1 -> Live SDL3 GUI + PNG file export
+                    //   val == 2 -> Fast live SDL3 GUI present ONLY (60+ FPS window drag!)
+                    (p, KVM_EXIT_IO_OUT) if p == FB_FLUSH_PORT => {
+                        let mode = data[0];
                         let fb_start = FB_PHYS_ADDR as usize;
                         let fb_len = (FB_WIDTH as usize) * (FB_HEIGHT as usize) * 4;
                         let fb_bytes = &vm.ram_slice()[fb_start..fb_start + fb_len];
                         if let Some(ref win) = gui_window {
                             win.present(fb_bytes);
                         }
-                        match png::write_argb_png(&screenshot_path, FB_WIDTH, FB_HEIGHT, fb_bytes) {
-                            Ok(()) => {
-                                eprintln!(
-                                    "\x1b[2m[TriOS-VMM] Framebuffer exportado -> {} ({}x{} PNG)\x1b[0m",
-                                    screenshot_path.display(),
-                                    FB_WIDTH,
-                                    FB_HEIGHT
-                                );
+                        if mode != 2 {
+                            flush_tx(&mut tx_buf, &mut stdout);
+                            match png::write_argb_png(&screenshot_path, FB_WIDTH, FB_HEIGHT, fb_bytes) {
+                                Ok(()) => {
+                                    eprintln!(
+                                        "\x1b[2m[TriOS-VMM] Framebuffer exportado -> {} ({}x{} PNG)\x1b[0m",
+                                        screenshot_path.display(),
+                                        FB_WIDTH,
+                                        FB_HEIGHT
+                                    );
+                                }
+                                Err(e) => eprintln!("[TriOS-VMM] Erro ao salvar PNG: {e}"),
                             }
-                            Err(e) => eprintln!("[TriOS-VMM] Erro ao salvar PNG: {e}"),
                         }
                     }
                     // Clean shutdown port (0xF4)
@@ -444,11 +505,12 @@ fn main() {
                             "\x1b[2m[TriOS-VMM] VM encerrada (exit_code={code}) em {:.2} ms.\x1b[0m",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        // In --demo --gui mode, keep the rendered desktop window open until closed or Esc!
                         if let Some(ref win) = gui_window {
                             if demo_mode {
                                 eprintln!("[TriOS-VMM] Janela GUI ativa — pressione Esc ou feche a janela para sair.");
-                                while !win.poll_should_quit() {
+                                let mut discard = Vec::new();
+                                while !win.poll_events(&mut discard) {
+                                    discard.clear();
                                     thread::sleep(Duration::from_millis(16));
                                 }
                             }

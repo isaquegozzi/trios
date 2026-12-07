@@ -1,6 +1,7 @@
 pub mod compositor;
 pub mod disk;
 pub mod font;
+pub mod input;
 pub mod memory;
 pub mod vfs;
 

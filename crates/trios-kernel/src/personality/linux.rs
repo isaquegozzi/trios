@@ -279,7 +279,7 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
             };
             copy_cstr_field(&mut uts.sysname, "TriOS");
             copy_cstr_field(&mut uts.nodename, "trios-microkernel");
-            copy_cstr_field(&mut uts.release, "0.4.0-polyglot");
+            copy_cstr_field(&mut uts.release, "0.5.0-polyglot");
             copy_cstr_field(&mut uts.version, "#1 Bare-Metal Rust (Linux+WinNT+Darwin)");
             copy_cstr_field(&mut uts.machine, "x86_64");
             copy_cstr_field(&mut uts.domainname, "(none)");
@@ -288,7 +288,7 @@ pub fn handle(slot: usize, trace: bool) -> SyscallAction {
             }
             if trace {
                 serial::ensure_newline();
-                kprintln!("  \x1b[2m[ABI/Linux  ] syscall #63  sys_uname() -> TriOS 0.4.0-polyglot x86_64\x1b[0m");
+                kprintln!("  \x1b[2m[ABI/Linux  ] syscall #63  sys_uname() -> TriOS 0.5.0-polyglot x86_64\x1b[0m");
             }
             set_ret(0);
             SyscallAction::Continue

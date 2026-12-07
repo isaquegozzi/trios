@@ -10,7 +10,7 @@ mod shell;
 
 use arch::{gdt, idt, paging, pic_pit, power, serial, syscall};
 use core::panic::PanicInfo;
-use core_os::{compositor, disk, memory};
+use core_os::{compositor, disk, input, memory};
 use trios_formats::boot::{
     BootInfo, BOOT_FLAG_DEMO_EXIT, BOOT_FLAG_SKIP_SHOWCASE, BOOT_INFO_MAGIC, FRAME_ALLOC_START,
     GUEST_RAM_SIZE,
@@ -68,6 +68,7 @@ pub extern "C" fn _start(boot_info_phys: u64) -> ! {
     };
     memory::init(alloc_start, alloc_end);
     disk::init(boot.disk_cmd_phys, boot.disk_dma_phys, boot.disk_sectors);
+    input::init(boot.input_ring_phys);
     compositor::init(boot.fb_phys, boot.fb_width, boot.fb_height, boot.fb_stride, boot.timer_hz);
     initfs::register_external(&boot);
     let (_, total_frames) = memory::stats();
@@ -75,12 +76,12 @@ pub extern "C" fn _start(boot_info_phys: u64) -> ! {
 
     kprintln!();
     kprintln!("\x1b[1;36m  ______     _  ____  _____ \x1b[0m");
-    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.4\x1b[0m — Polyglot Preemptive Microkernel + TriFS Disk");
-    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  PIT OneShot 6ms · CR3 por PID · ARGB 800x500 · DMA Disk");
+    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.5\x1b[0m — Interactive Polyglot Microkernel + Desktop");
+    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  PIT OneShot 8ms · CR3/PID · TriFS Disk · Mouse+Teclado");
     kprintln!("\x1b[1;36m / / / /  / // /_/ /___/ /  \x1b[0m  Mundos: \x1b[32mLinux @0x400000\x1b[0m + \x1b[36mWinNT @0x140000000\x1b[0m + \x1b[35mmacOS @0x100000000\x1b[0m");
     kprintln!("\x1b[1;36m/_/ /_/  /_/ \\____//____/   \x1b[0m");
     kprintln!();
-    kprintln!("[BOOT] GDT + TSS + IDT + 8259 PIC + 8254 PIT OneShot (6ms) + SYSCALL/SYSRET + NXE ativos");
+    kprintln!("[BOOT] GDT + TSS + IDT + 8259 PIC + 8254 PIT OneShot (8ms) + SYSCALL/SYSRET + NXE ativos");
     kprintln!(
         "[BOOT] HHDM 0xFFFF800000000000 | Framebuffer {}x{} ARGB @ {:#x} | Pool: {} MiB livres",
         boot.fb_width,
