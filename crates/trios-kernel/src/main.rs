@@ -10,17 +10,20 @@ mod shell;
 
 use arch::{gdt, idt, paging, power, serial, syscall};
 use core::panic::PanicInfo;
+use core_os::memory;
+use trios_formats::boot::{
+    BootInfo, BOOT_FLAG_DEMO_EXIT, BOOT_FLAG_SKIP_SHOWCASE, BOOT_INFO_MAGIC, FRAME_ALLOC_START,
+    GUEST_RAM_SIZE,
+};
 
 extern "C" {
     static mut __bss_start: u8;
     static mut __bss_end: u8;
 }
 
-const BOOT_FLAG_DEMO_EXIT: u64 = 1;
-
 #[no_mangle]
 #[link_section = ".text._start"]
-pub extern "C" fn _start(boot_flags: u64) -> ! {
+pub extern "C" fn _start(boot_info_phys: u64) -> ! {
     // 1. Zero kernel .bss defensively
     unsafe {
         let start = &raw mut __bss_start as usize;
@@ -30,41 +33,80 @@ pub extern "C" fn _start(boot_flags: u64) -> ! {
         }
     }
 
-    // 2. Initialize hardware layers (Serial UART, GDT+TSS, IDT, 4-level Paging, SYSCALL MSRs)
+    // 2. Snapshot BootInfo from physical RAM before switching CR3
+    let boot = unsafe {
+        if boot_info_phys >= 0x1000 && boot_info_phys < 0x0040_0000 {
+            let candidate = core::ptr::read_unaligned(boot_info_phys as *const BootInfo);
+            if candidate.magic == BOOT_INFO_MAGIC {
+                candidate
+            } else {
+                BootInfo::empty()
+            }
+        } else {
+            BootInfo::empty()
+        }
+    };
+
+    // 3. Initialize hardware layers (Serial, GDT+TSS, IDT, 4-level HHDM Paging, SYSCALL+NX MSRs)
     serial::init();
     gdt::init(syscall::kernel_stack_top());
     idt::init();
     paging::init();
     syscall::init();
 
+    // 4. Initialize physical 4 KiB frame allocator (48 MiB dynamic pool) & external binaries
+    let alloc_start = if boot.frame_alloc_start != 0 {
+        boot.frame_alloc_start
+    } else {
+        FRAME_ALLOC_START
+    };
+    let alloc_end = if boot.frame_alloc_end > alloc_start {
+        boot.frame_alloc_end
+    } else {
+        GUEST_RAM_SIZE
+    };
+    memory::init(alloc_start, alloc_end);
+    initfs::register_external(&boot);
+    let (_, total_frames) = memory::stats();
+
     kprintln!();
     kprintln!("\x1b[1;36m  ______     _  ____  _____ \x1b[0m");
-    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.1\x1b[0m — Polyglot Microkernel in Rust");
-    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  Arquitetura: x86_64 Bare-Metal + OS Personalities");
-    kprintln!("\x1b[1;36m / / / /  / // /_/ /___/ /  \x1b[0m  Mundos: \x1b[32mLinux ELF64\x1b[0m + \x1b[36mWindows PE32+\x1b[0m + \x1b[35mmacOS Mach-O\x1b[0m");
+    kprintln!("\x1b[1;36m /_  __/____(_)/ __ \\/ ___/ \x1b[0m  \x1b[1mTriOS v0.2\x1b[0m — Polyglot Microkernel in Rust");
+    kprintln!("\x1b[1;36m  / / / ___/ // / / /\\__ \\  \x1b[0m  CR3 por Processo · W^X/NX · IPC Bloqueante · --exec");
+    kprintln!("\x1b[1;36m / / / /  / // /_/ /___/ /  \x1b[0m  Mundos: \x1b[32mLinux @0x400000\x1b[0m + \x1b[36mWinNT @0x140000000\x1b[0m + \x1b[35mmacOS @0x100000000\x1b[0m");
     kprintln!("\x1b[1;36m/_/ /_/  /_/ \\____//____/   \x1b[0m");
     kprintln!();
-    kprintln!("[BOOT] COM1 UART 16550 inicializada (0x3F8)");
-    kprintln!("[BOOT] GDT + TSS 64-bit carregados (Ring 0 CS=0x08, Ring 3 DS=0x1B / CS=0x23)");
-    kprintln!("[BOOT] IDT instalada (#DE, #UD, #DF[IST1], #GP, #PF com isolamento Ring 3)");
-    kprintln!("[BOOT] Paginacao 4-niveis ativa: Kernel 0x00100000..0x003FFFFF [Ring 0], User 0x00400000..0x005FFFFF [Ring 3]");
-    kprintln!("[BOOT] MSRs SYSCALL/SYSRET configurados (EFER.SCE + STAR + LSTAR + SFMASK + swapgs)");
+    kprintln!("[BOOT] GDT + TSS + IDT + SYSCALL/SYSRET + EFER.NXE ativos");
+    kprintln!(
+        "[BOOT] HHDM em 0xFFFF800000000000 | Alocador fisico: {} frames ({} MiB livres)",
+        total_frames,
+        (total_frames * 4) / 1024
+    );
+    if initfs::external_count() > 0 {
+        kprintln!(
+            "[BOOT] BootInfo: {} binario(s) externo(s) carregado(s) do host via --exec",
+            initfs::external_count()
+        );
+    }
     kprintln!();
 
-    // 3. Execute the 3-Worlds + Ring-3 Hardware Protection Showcase!
-    shell::run_showcase();
+    // 5. Run external binaries (if passed via --exec) and/or concurrent 3-world showcase
+    if (boot.flags & BOOT_FLAG_SKIP_SHOWCASE) == 0 {
+        shell::run_concurrent_showcase();
+    }
+    shell::run_external_binaries();
 
-    if (boot_flags & BOOT_FLAG_DEMO_EXIT) != 0 {
-        kprintln!("[BOOT] Modo --demo concluido com sucesso. Encerrando VM...");
+    if (boot.flags & BOOT_FLAG_DEMO_EXIT) != 0 {
+        kprintln!("[BOOT] Execucao concluida com sucesso. Encerrando VM...");
         power::shutdown(0);
     }
 
-    // 4. Drop into interactive Ring-0 kernel shell
     shell::run_interactive();
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    serial::ensure_newline();
     kprintln!("\x1b[1;41m[KERNEL PANIC]\x1b[0m {}", info);
     power::shutdown(1);
 }

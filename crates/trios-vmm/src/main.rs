@@ -11,25 +11,24 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
+use trios_formats::boot::{
+    BootInfo, ExtBinaryDesc, BOOT_FLAG_DEMO_EXIT, BOOT_FLAG_SKIP_SHOWCASE, BOOT_INFO_PHYS_ADDR,
+    EXT_BIN_STAGING_BASE, EXT_BIN_STAGING_LIMIT, FRAME_ALLOC_START, GUEST_RAM_SIZE, MAX_EXT_BINS,
+};
 use trios_formats::elf64;
 use tty::{RawTerminalGuard, SerialInput};
 
-const GUEST_RAM_SIZE: usize = 32 * 1024 * 1024; // 32 MiB physical RAM
 const BOOT_PML4_ADDR: u64 = 0x2000;
 const BOOT_PDPT_ADDR: u64 = 0x3000;
 const BOOT_PD_ADDR: u64 = 0x4000;
 const INITIAL_KERNEL_STACK: u64 = 0x003F_F000;
-
-const BOOT_FLAG_DEMO_EXIT: u64 = 1;
 
 fn write_u64_ram(ram: &mut [u8], addr: u64, val: u64) {
     let off = addr as usize;
     ram[off..off + 8].copy_from_slice(&val.to_le_bytes());
 }
 
-/// Sets up bootstrap 64-bit identity page tables (2 MiB pages covering 0..32 MiB)
-/// so the vCPU can enter `_start` directly in 64-bit Long Mode.
-/// Once running, `trios-kernel` installs its own 4 KiB page tables with Ring 3 separation.
+/// Bootstrap 64-bit identity page tables (32 x 2 MiB = 64 MiB) before `trios-kernel` installs HHDM.
 fn setup_boot_page_tables(ram: &mut [u8]) {
     const PRESENT: u64 = 1 << 0;
     const WRITABLE: u64 = 1 << 1;
@@ -37,7 +36,7 @@ fn setup_boot_page_tables(ram: &mut [u8]) {
 
     write_u64_ram(ram, BOOT_PML4_ADDR, BOOT_PDPT_ADDR | PRESENT | WRITABLE);
     write_u64_ram(ram, BOOT_PDPT_ADDR, BOOT_PD_ADDR | PRESENT | WRITABLE);
-    for i in 0..16u64 {
+    for i in 0..32u64 {
         let phys = i * 0x0020_0000;
         write_u64_ram(
             ram,
@@ -47,19 +46,19 @@ fn setup_boot_page_tables(ram: &mut [u8]) {
     }
 }
 
-fn configure_long_mode(vcpu: &kvm::Vcpu, entry_rip: u64, boot_flags: u64) -> io::Result<()> {
+fn configure_long_mode(vcpu: &kvm::Vcpu, entry_rip: u64, boot_info_phys: u64) -> io::Result<()> {
     let mut sregs = vcpu.get_sregs()?;
 
     let code_seg = KvmSegment {
         base: 0,
         limit: 0xFFFF_FFFF,
         selector: 0x08,
-        type_: 11, // Execute/Read, accessed
+        type_: 11,
         present: 1,
         dpl: 0,
         db: 0,
         s: 1,
-        l: 1, // 64-bit Long Mode code segment
+        l: 1,
         g: 1,
         avl: 0,
         unusable: 0,
@@ -70,7 +69,7 @@ fn configure_long_mode(vcpu: &kvm::Vcpu, entry_rip: u64, boot_flags: u64) -> io:
         base: 0,
         limit: 0xFFFF_FFFF,
         selector: 0x10,
-        type_: 3, // Read/Write, accessed
+        type_: 3,
         present: 1,
         dpl: 0,
         db: 1,
@@ -109,11 +108,8 @@ fn configure_long_mode(vcpu: &kvm::Vcpu, entry_rip: u64, boot_flags: u64) -> io:
     sregs.ldt.unusable = 1;
 
     sregs.cr3 = BOOT_PML4_ADDR;
-    // CR4: PAE (bit 5) | OSFXSR (bit 9) | OSXMMEXCPT (bit 10)
     sregs.cr4 = (1 << 5) | (1 << 9) | (1 << 10);
-    // CR0: PE (0) | MP (1) | ET (4) | NE (5) | WP (16) | PG (31)
     sregs.cr0 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16) | (1 << 31);
-    // EFER: SCE (0) | LME (8) | LMA (10) | NXE (11)
     sregs.efer = (1 << 0) | (1 << 8) | (1 << 10) | (1 << 11);
 
     vcpu.set_sregs(&sregs)?;
@@ -121,7 +117,7 @@ fn configure_long_mode(vcpu: &kvm::Vcpu, entry_rip: u64, boot_flags: u64) -> io:
     let regs = KvmRegs {
         rip: entry_rip,
         rsp: INITIAL_KERNEL_STACK,
-        rdi: boot_flags,
+        rdi: boot_info_phys,
         rflags: 0x2,
         ..Default::default()
     };
@@ -137,12 +133,24 @@ fn default_kernel_path() -> PathBuf {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut demo_mode = false;
+    let mut skip_showcase = false;
     let mut kernel_path = default_kernel_path();
+    let mut exec_paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--demo" => demo_mode = true,
+            "--only-exec" => skip_showcase = true,
+            "--exec" => {
+                i += 1;
+                if i < args.len() {
+                    exec_paths.push(PathBuf::from(&args[i]));
+                } else {
+                    eprintln!("Erro: --exec requer um caminho de arquivo");
+                    process::exit(1);
+                }
+            }
             "--kernel" => {
                 i += 1;
                 if i < args.len() {
@@ -150,10 +158,11 @@ fn main() {
                 }
             }
             "--help" | "-h" => {
-                println!("TriOS KVM Hypervisor (x86_64 hardware-accelerated VMM)");
-                println!("Uso: trios-vmm [--demo] [--kernel <caminho-elf>]");
-                println!("  --demo    Executa a demo dos 3 mundos + isolamento Ring 3 e encerra");
-                println!("  (padrao)  Executa a demo e abre o shell interativo Ring 0 do TriOS");
+                println!("TriOS v0.2 KVM Hypervisor (x86_64 hardware-accelerated VMM)");
+                println!("Uso: trios-vmm [--demo] [--exec <binario>]... [--only-exec] [--kernel <elf>]");
+                println!("  --demo         Executa a demo / binarios --exec e encerra automaticamente");
+                println!("  --exec <path>  Carrega um binario ELF64 / PE32+ / Mach-O do host no TriOS");
+                println!("  --only-exec    Pula a demo interna e executa apenas os binarios de --exec");
                 return;
             }
             other => {
@@ -162,6 +171,11 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if exec_paths.len() > MAX_EXT_BINS {
+        eprintln!("[VMM] Limite maximo de {MAX_EXT_BINS} binarios em --exec excedido.");
+        process::exit(1);
     }
 
     let kernel_bytes = fs::read(&kernel_path).unwrap_or_else(|e| {
@@ -184,10 +198,10 @@ fn main() {
     });
     let mut vm = kvm.create_vm().expect("KVM_CREATE_VM failed");
     let ram = vm
-        .allocate_ram(GUEST_RAM_SIZE)
-        .expect("Failed to allocate guest RAM");
+        .allocate_ram(GUEST_RAM_SIZE as usize)
+        .expect("Failed to allocate 64 MiB guest RAM");
 
-    // Load every PT_LOAD segment of our bare-metal Rust kernel into guest physical RAM
+    // 1. Load bare-metal kernel ELF64 into guest RAM
     for seg in parsed.segments() {
         let dst_start = seg.vaddr as usize;
         let dst_end = dst_start + seg.mem_size;
@@ -204,18 +218,71 @@ fn main() {
         }
     }
 
+    // 2. Stage external binaries (--exec) into 0x0080_0000..0x00FF_FFFF and populate BootInfo
+    let mut boot_info = BootInfo::empty();
+    boot_info.total_ram = GUEST_RAM_SIZE;
+    boot_info.frame_alloc_start = FRAME_ALLOC_START;
+    boot_info.frame_alloc_end = GUEST_RAM_SIZE;
+    if demo_mode {
+        boot_info.flags |= BOOT_FLAG_DEMO_EXIT;
+    }
+    if skip_showcase {
+        boot_info.flags |= BOOT_FLAG_SKIP_SHOWCASE;
+    }
+
+    let mut stage_cursor = EXT_BIN_STAGING_BASE;
+    for path in &exec_paths {
+        let bytes = fs::read(path).unwrap_or_else(|e| {
+            eprintln!("[VMM] Falha ao ler binario externo {}: {e}", path.display());
+            process::exit(1);
+        });
+        let aligned_len = ((bytes.len() as u64) + 0xFFF) & !0xFFF;
+        if stage_cursor + aligned_len > EXT_BIN_STAGING_LIMIT {
+            eprintln!("[VMM] Binarios --exec excedem area de staging de 8 MiB.");
+            process::exit(1);
+        }
+        let dst = stage_cursor as usize;
+        ram[dst..dst + bytes.len()].copy_from_slice(&bytes);
+
+        let mut desc = ExtBinaryDesc::empty();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ext_bin");
+        let nb = file_name.as_bytes();
+        let nlen = nb.len().min(desc.name.len());
+        desc.name[..nlen].copy_from_slice(&nb[..nlen]);
+        desc.name_len = nlen as u32;
+        desc.phys_addr = stage_cursor;
+        desc.size = bytes.len() as u64;
+
+        let idx = boot_info.ext_bin_count as usize;
+        boot_info.ext_bins[idx] = desc;
+        boot_info.ext_bin_count += 1;
+        stage_cursor += aligned_len.max(0x1000);
+    }
+
+    // Write BootInfo struct at physical 0x0001_0000
+    let bi_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&boot_info as *const BootInfo) as *const u8,
+            std::mem::size_of::<BootInfo>(),
+        )
+    };
+    let bi_off = BOOT_INFO_PHYS_ADDR as usize;
+    ram[bi_off..bi_off + bi_bytes.len()].copy_from_slice(bi_bytes);
+
     setup_boot_page_tables(ram);
 
     let vcpu = vm.create_vcpu(0).expect("KVM_CREATE_VCPU failed");
-    let boot_flags = if demo_mode { BOOT_FLAG_DEMO_EXIT } else { 0 };
-    configure_long_mode(&vcpu, parsed.entry_point, boot_flags)
+    configure_long_mode(&vcpu, parsed.entry_point, BOOT_INFO_PHYS_ADDR)
         .expect("Failed to configure x86_64 Long Mode on vCPU");
 
     eprintln!(
-        "\x1b[2m[TriOS-VMM] KVM/AMD-V ativo | RAM=32MiB | Kernel={} ({}B) | Entry={:#x}\x1b[0m",
+        "\x1b[2m[TriOS-VMM] KVM/AMD-V ativo | RAM=64MiB | Kernel={} ({}B) | ExtBins={}\x1b[0m",
         kernel_path.display(),
         kernel_bytes.len(),
-        parsed.entry_point
+        boot_info.ext_bin_count
     );
 
     let _tty_guard = if !demo_mode {
@@ -241,30 +308,22 @@ fn main() {
                 let io_ev = vcpu.io_exit();
                 let data = vcpu.io_data_mut(io_ev.data_offset, io_ev.size as usize);
                 match (io_ev.port, io_ev.direction) {
-                    // COM1 Data TX (0x3F8)
                     (0x3F8, KVM_EXIT_IO_OUT) => {
                         let _ = stdout.write_all(&data[..1]);
                         let _ = stdout.flush();
                     }
-                    // COM1 Data RX (0x3F8)
                     (0x3F8, KVM_EXIT_IO_IN) => {
                         data[0] = serial_in.pop_byte();
                     }
-                    // COM1 Line Status Register (0x3FD)
                     (0x3FD, KVM_EXIT_IO_IN) => {
-                        // Bit 5 + 6: TX holding & shift register empty
                         let mut lsr = 0x60u8;
                         if !demo_mode && serial_in.poll_bytes(15) {
-                            lsr |= 0x01; // Data ready
+                            lsr |= 0x01;
                         }
                         data[0] = lsr;
                     }
-                    // Other COM1 control registers (0x3F9..=0x3FF)
-                    (0x3F9..=0x3FF, KVM_EXIT_IO_IN) => {
-                        data[0] = 0;
-                    }
+                    (0x3F9..=0x3FF, KVM_EXIT_IO_IN) => data[0] = 0,
                     (0x3F9..=0x3FF, KVM_EXIT_IO_OUT) => {}
-                    // Clean shutdown port (0xF4)
                     (0xF4, KVM_EXIT_IO_OUT) => {
                         let code = data[0];
                         let elapsed = boot_start.elapsed();
@@ -276,9 +335,7 @@ fn main() {
                         );
                         process::exit(code as i32);
                     }
-                    (_, KVM_EXIT_IO_IN) => {
-                        data.fill(0xFF);
-                    }
+                    (_, KVM_EXIT_IO_IN) => data.fill(0xFF),
                     _ => {}
                 }
             }

@@ -1,34 +1,75 @@
 use crate::arch::{power, serial};
-use crate::core_os::with_kernel;
+use crate::core_os::{self, memory, vfs, with_kernel};
 use crate::initfs::{self, INITFS};
 use crate::loader;
 use crate::{kprint, kprintln};
 
-pub fn run_showcase() {
+pub fn run_concurrent_showcase() {
     with_kernel(|k| k.ipc.clear());
+    let (used_before, total_frames) = memory::stats();
 
     kprintln!("\x1b[1;34m================================================================================\x1b[0m");
-    kprintln!("\x1b[1;37m  DEMO: 3 Mundos (Linux + Windows + macOS) em Ring 3 no mesmo Microkernel Rust\x1b[0m");
+    kprintln!("\x1b[1;37m  DEMO CONCORRENTE: 3 Mundos SIMULTANEOS com CR3 proprio + IPC Bloqueante\x1b[0m");
     kprintln!("\x1b[1;34m================================================================================\x1b[0m");
+    kprintln!(
+        "  Spawning macOS (@0x100000000), Linux (@0x00400000) e Windows (@0x140000000) juntos..."
+    );
 
-    for name in ["linux", "windows", "macos"] {
-        if let Some(file) = initfs::find(name) {
-            let _ = loader::execute_binary(file);
-            kprintln!();
+    // Spawn macOS FIRST so it runs first, blocks on empty IPC bus, and yields CPU to Linux & Windows!
+    for name in ["macos", "linux", "windows"] {
+        if let Some((label, bytes)) = initfs::find_any(name) {
+            if let Err(e) = loader::spawn_binary(label, bytes) {
+                kprintln!("  [ERRO] Falha ao carregar {}: {:?}", label, e);
+            }
         }
     }
+    kprintln!();
+    let _ = core_os::run_scheduler();
+    kprintln!();
 
     kprintln!("\x1b[1;34m--------------------------------------------------------------------------------\x1b[0m");
     kprintln!("\x1b[1;37m  DEMO DE ISOLAMENTO: Protecao de Hardware Ring 3 -> Ring 0 (#PF MMU)\x1b[0m");
     kprintln!("\x1b[1;34m--------------------------------------------------------------------------------\x1b[0m");
-    if let Some(fault_bin) = initfs::find("fault") {
-        let _ = loader::execute_binary(fault_bin);
+    if let Some((label, bytes)) = initfs::find_any("fault") {
+        let _ = loader::execute_single(label, bytes);
     }
+
+    let (used_after, _) = memory::stats();
+    kprintln!();
+    kprintln!(
+        "\x1b[1;32m[MEM/AUDIT]\x1b[0m Frames fisicos (4 KiB): antes={} -> depois={} / {} livres ({} vazamentos!)",
+        used_before,
+        used_after,
+        total_frames,
+        used_after.saturating_sub(used_before)
+    );
     kprintln!();
 }
 
+pub fn run_external_binaries() {
+    let count = initfs::external_count();
+    if count == 0 {
+        return;
+    }
+    kprintln!("\x1b[1;34m================================================================================\x1b[0m");
+    kprintln!(
+        "\x1b[1;37m  BINARIOS EXTERNOS (--exec): {} executavel(is) carregado(s) do host\x1b[0m",
+        count
+    );
+    kprintln!("\x1b[1;34m================================================================================\x1b[0m");
+    for i in 0..count {
+        if let Some((name, bytes)) = initfs::external_at(i) {
+            match loader::execute_single(name, bytes) {
+                Ok(_) => {}
+                Err(e) => kprintln!("[ERRO] Nao foi possivel executar '{}': {:?}", name, e),
+            }
+            kprintln!();
+        }
+    }
+}
+
 pub fn run_interactive() -> ! {
-    kprintln!("\x1b[1;32mTriOS Kernel Shell pronto.\x1b[0m Digite \x1b[1mhelp\x1b[0m para ver os comandos (ou \x1b[1mhalt\x1b[0m para sair).");
+    kprintln!("\x1b[1;32mTriOS v0.2 Kernel Shell pronto.\x1b[0m Digite \x1b[1mhelp\x1b[0m (ou \x1b[1mhalt\x1b[0m para sair).");
 
     let mut line = [0u8; 128];
     loop {
@@ -45,53 +86,83 @@ pub fn run_interactive() -> ! {
 
         match cmd {
             "help" => {
-                kprintln!("Comandos do Microkernel TriOS (Ring 0):");
-                kprintln!("  ls                 - Lista os binarios ELF64 / PE32+ / Mach-O no initfs");
-                kprintln!("  inspect <nome>     - Inspeciona headers e segmentos (linux|windows|macos|fault)");
-                kprintln!("  run <nome|all>     - Carrega e executa binario em hardware Ring 3");
-                kprintln!("  ipc [clear]        - Mostra ou limpa o barramento IPC compartilhado");
-                kprintln!("  trace <on|off>     - Ativa/desativa log de traducao de syscalls por ABI");
-                kprintln!("  caps               - Mostra a tabela padrao de capabilities/objetos");
-                kprintln!("  halt | exit        - Encerra o microkernel e o hypervisor KVM");
+                kprintln!("Comandos do Microkernel TriOS v0.2 (Ring 0):");
+                kprintln!("  ls                     - Lista binarios do initfs e externos (--exec)");
+                kprintln!("  inspect [nome]         - Inspeciona headers ELF64 / PE32+ / Mach-O");
+                kprintln!("  run <nome|concurrent>  - Executa um binario ou os 3 mundos em concorrencia");
+                kprintln!("  mem                    - Estatisticas do alocador fisico de frames (4 KiB)");
+                kprintln!("  vfs                    - Lista arquivos no VFS unificado");
+                kprintln!("  ipc [clear]            - Mostra ou limpa o barramento IPC compartilhado");
+                kprintln!("  trace <on|off>         - Liga/desliga trace de syscalls por ABI");
+                kprintln!("  sched <on|off>         - Liga/desliga trace de context switches / CR3");
+                kprintln!("  caps                   - Mostra a tabela padrao de capabilities/handles");
+                kprintln!("  halt | exit            - Encerra o microkernel e o hypervisor KVM");
             }
             "ls" => {
+                kprintln!("InitFS (embarcados):");
                 for f in INITFS {
                     kprintln!(
-                        "  \x1b[1m{:<8}\x1b[0m {:<26} {:>5}B  {}",
-                        f.name,
-                        f.path,
-                        f.bytes.len(),
-                        f.description
+                        "  \x1b[1m{:<10}\x1b[0m {:<26} {:>6}B  {}",
+                        f.name, f.path, f.bytes.len(), f.description
                     );
+                }
+                let ext = initfs::external_count();
+                if ext > 0 {
+                    kprintln!("Externos (--exec):");
+                    for i in 0..ext {
+                        if let Some((name, bytes)) = initfs::external_at(i) {
+                            kprintln!("  \x1b[1;33m{:<10}\x1b[0m {:>6}B  (carregado do host via BootInfo)", name, bytes.len());
+                        }
+                    }
                 }
             }
             "inspect" => match arg {
                 Some(name) => {
-                    if let Some(f) = initfs::find(name) {
-                        loader::inspect_binary(f);
+                    if let Some((label, bytes)) = initfs::find_any(name) {
+                        loader::inspect_bytes(label, bytes);
                     } else {
-                        kprintln!("Binario nao encontrado: '{}'. Use: linux, windows, macos, fault", name);
+                        kprintln!("Binario nao encontrado: '{}'.", name);
                     }
                 }
                 None => {
                     for f in INITFS {
-                        loader::inspect_binary(f);
+                        loader::inspect_bytes(f.path, f.bytes);
                         kprintln!();
+                    }
+                    for i in 0..initfs::external_count() {
+                        if let Some((name, bytes)) = initfs::external_at(i) {
+                            loader::inspect_bytes(name, bytes);
+                            kprintln!();
+                        }
                     }
                 }
             },
             "run" => match arg {
-                Some("all") | None => run_showcase(),
+                Some("all") | Some("concurrent") | None => run_concurrent_showcase(),
                 Some(name) => {
-                    if let Some(f) = initfs::find(name) {
-                        if let Err(e) = loader::execute_binary(f) {
-                            kprintln!("[ERRO] Falha ao carregar {}: {:?}", f.path, e);
+                    if let Some((label, bytes)) = initfs::find_any(name) {
+                        if let Err(e) = loader::execute_single(label, bytes) {
+                            kprintln!("[ERRO] Falha ao carregar {}: {:?}", label, e);
                         }
                     } else {
-                        kprintln!("Binario nao encontrado: '{}'. Use: linux, windows, macos, fault, all", name);
+                        kprintln!("Binario nao encontrado: '{}'. Use 'ls' para ver disponiveis.", name);
                     }
                 }
             },
+            "mem" => {
+                let (used, total) = memory::stats();
+                let free = total.saturating_sub(used);
+                kprintln!(
+                    "Alocador Fisico (4 KiB frames): {} usados / {} livres / {} total ({} KiB livres)",
+                    used, free, total, free * 4
+                );
+            }
+            "vfs" => {
+                kprintln!("VFS Unificado (acessivel por openat/open nas personalidades):");
+                for f in vfs::VFS_FILES {
+                    kprintln!("  {:<22} ({} bytes)", f.path, f.content.len());
+                }
+            }
             "ipc" => {
                 if arg == Some("clear") {
                     with_kernel(|k| k.ipc.clear());
@@ -119,21 +190,32 @@ pub fn run_interactive() -> ! {
                 }
                 _ => {
                     let cur = with_kernel(|k| k.trace_syscalls);
-                    kprintln!(
-                        "Syscall ABI tracing: {} (use 'trace on' ou 'trace off')",
-                        if cur { "ATIVADO" } else { "DESATIVADO" }
-                    );
+                    kprintln!("Syscall ABI tracing: {}", if cur { "ATIVADO" } else { "DESATIVADO" });
+                }
+            },
+            "sched" => match arg {
+                Some("on") => {
+                    with_kernel(|k| k.trace_sched = true);
+                    kprintln!("Scheduler CR3/IPC tracing: ATIVADO");
+                }
+                Some("off") => {
+                    with_kernel(|k| k.trace_sched = false);
+                    kprintln!("Scheduler CR3/IPC tracing: DESATIVADO");
+                }
+                _ => {
+                    let cur = with_kernel(|k| k.trace_sched);
+                    kprintln!("Scheduler CR3/IPC tracing: {}", if cur { "ATIVADO" } else { "DESATIVADO" });
                 }
             },
             "caps" => {
-                kprintln!("Tabela de Capabilities Unificadas do Microkernel (NT Object + Mach Port):");
-                kprintln!("  Handle 0 -> ConsoleIn    [READ]");
-                kprintln!("  Handle 1 -> ConsoleOut   [WRITE]  (Linux fd=1, Win STD_OUTPUT_HANDLE, macOS fd=1)");
-                kprintln!("  Handle 2 -> ConsoleOut   [WRITE]");
-                kprintln!("  Handle 3 -> TriOS::IpcBus [READ | WRITE | IPC] (compartilhado entre os 3 mundos)");
+                kprintln!("Tabela de Capabilities Unificadas (NT Object + Mach Port):");
+                kprintln!("  Handle 0     -> ConsoleIn    [READ]");
+                kprintln!("  Handle 1, 2  -> ConsoleOut   [WRITE] (Linux fd=1, Win STD_OUTPUT_HANDLE, macOS fd=1)");
+                kprintln!("  Handle 3     -> TriOS::IpcBus [READ | WRITE | IPC] (bloqueante entre mundos)");
+                kprintln!("  Handle 4..15 -> VfsFile      [READ]  (alocados dinamicamente por open/openat)");
             }
             "halt" | "exit" | "quit" => {
-                kprintln!("Encerrando TriOS Microkernel...");
+                kprintln!("Encerrando TriOS v0.2 Microkernel...");
                 power::shutdown(0);
             }
             _ => {
@@ -159,7 +241,6 @@ fn read_line(buf: &mut [u8]) -> usize {
                 }
             }
             0x03 | 0x04 => {
-                // Ctrl+C / Ctrl+D -> clean shutdown
                 serial::write_str("\n");
                 power::shutdown(0);
             }

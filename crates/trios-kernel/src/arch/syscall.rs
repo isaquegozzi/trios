@@ -1,34 +1,43 @@
-use crate::arch::{gdt, rdmsr, wrmsr};
+use crate::arch::{gdt, paging, rdmsr, wrmsr};
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
 const MSR_SFMASK: u32 = 0xC000_0084;
+const MSR_FS_BASE: u32 = 0xC000_0100;
 const MSR_GS_BASE: u32 = 0xC000_0101;
 const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 const EFER_SCE: u64 = 1 << 0;
+const EFER_NXE: u64 = 1 << 11;
 
-/// Full register frame saved on the kernel stack upon every Ring-3 `SYSCALL`.
+/// Full Ring-3 register context saved/restored across every SYSCALL and context switch.
+/// Field offsets MUST match the naked assembly below (`0, 8, 16, ..., 120`).
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct SyscallFrame {
-    pub r15: u64,
-    pub r14: u64,
-    pub r13: u64,
-    pub r12: u64,
-    pub rbp: u64,
-    pub rbx: u64,
-    pub r9: u64,
-    pub r8: u64,
-    pub r10: u64,
-    pub rdx: u64,
-    pub rsi: u64,
-    pub rdi: u64,
-    pub rax: u64,
-    pub user_rip: u64,
-    pub user_rflags: u64,
-    pub user_rsp: u64,
+    pub r15: u64,         // 0
+    pub r14: u64,         // 8
+    pub r13: u64,         // 16
+    pub r12: u64,         // 24
+    pub rbp: u64,         // 32
+    pub rbx: u64,         // 40
+    pub r9: u64,          // 48
+    pub r8: u64,          // 56
+    pub r10: u64,         // 64
+    pub rdx: u64,         // 72
+    pub rsi: u64,         // 80
+    pub rdi: u64,         // 88
+    pub rax: u64,         // 96
+    pub user_rip: u64,    // 104
+    pub user_rflags: u64, // 112
+    pub user_rsp: u64,    // 120
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrapReason {
+    Syscall,
+    UserFault,
 }
 
 #[repr(C, align(16))]
@@ -41,16 +50,24 @@ struct CpuControl {
     kernel_syscall_rsp: u64, // offset 0
     user_rsp_scratch: u64,   // offset 8
     saved_kernel_rsp: u64,   // offset 16
+    active_frame_ptr: u64,   // offset 24
 }
 
 static mut CPU_CONTROL: CpuControl = CpuControl {
     kernel_syscall_rsp: 0,
     user_rsp_scratch: 0,
     saved_kernel_rsp: 0,
+    active_frame_ptr: 0,
 };
 
 pub fn kernel_stack_top() -> u64 {
     unsafe { (&raw const KERNEL_SYSCALL_STACK.0 as usize + 32768) as u64 & !0xF }
+}
+
+pub fn set_fs_base(base: u64) {
+    unsafe {
+        wrmsr(MSR_FS_BASE, base);
+    }
 }
 
 pub fn init() {
@@ -59,83 +76,108 @@ pub fn init() {
         CPU_CONTROL.kernel_syscall_rsp = kstack;
         gdt::set_kernel_stack(kstack);
 
-        // Enable SYSCALL/SYSRET instruction extension in EFER
+        // Enable SYSCALL/SYSRET (SCE) + No-Execute page protection (NXE)
         let efer = rdmsr(MSR_EFER);
-        wrmsr(MSR_EFER, efer | EFER_SCE);
+        wrmsr(MSR_EFER, efer | EFER_SCE | EFER_NXE);
 
         // STAR[47:32] = 0x08 (Kernel CS -> SS=0x10)
         // STAR[63:48] = 0x10 (SYSRET 64-bit -> SS=0x18|3=0x1B, CS=0x20|3=0x23)
         let star: u64 = ((0x0010u64) << 48) | ((0x0008u64) << 32);
         wrmsr(MSR_STAR, star);
 
-        // LSTAR = RIP target of SYSCALL
         wrmsr(MSR_LSTAR, syscall_entry as *const () as u64);
-
-        // SFMASK = clear TF | IF | DF | AC on SYSCALL entry
         wrmsr(MSR_SFMASK, 0x0000_0000_0000_4700);
 
-        // Invariant: Outside of SYSCALL handler, GS_BASE=0 and KERNEL_GS_BASE=&CPU_CONTROL
+        wrmsr(MSR_FS_BASE, 0);
         wrmsr(MSR_GS_BASE, 0);
         wrmsr(MSR_KERNEL_GS_BASE, &raw const CPU_CONTROL as u64);
     }
+}
+
+/// Loads `cr3` and `fs_base`, drops to Ring 3 restoring `frame`, and runs until
+/// the next `SYSCALL` or Ring-3 hardware fault. Returns with `frame` updated and `cr3` active.
+pub fn run_to_trap(frame: &mut SyscallFrame, cr3: u64, fs_base: u64) -> TrapReason {
+    paging::load_cr3(cr3);
+    set_fs_base(fs_base);
+    let rc = unsafe { run_to_trap_raw(frame as *mut SyscallFrame) };
+    if rc == 0 {
+        TrapReason::Syscall
+    } else {
+        TrapReason::UserFault
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn run_to_trap_raw(frame: *mut SyscallFrame) -> u64 {
+    core::arch::naked_asm!(
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+
+        "lea rax, [rip + {cpu_ctrl}]",
+        "mov [rax + 16], rsp",      // saved_kernel_rsp
+        "mov [rax + 24], rdi",      // active_frame_ptr = &mut SyscallFrame
+
+        // Build hardware Ring-3 iretq frame from SyscallFrame
+        "push 0x1B",                // User SS (USER_DS = 0x18 | 3)
+        "push qword ptr [rdi + 120]", // user_rsp
+        "push qword ptr [rdi + 112]", // user_rflags
+        "push 0x23",                // User CS (USER_CS = 0x20 | 3)
+        "push qword ptr [rdi + 104]", // user_rip
+
+        // Restore all Ring-3 GPRs (restore rdi last)
+        "mov r15, [rdi + 0]",
+        "mov r14, [rdi + 8]",
+        "mov r13, [rdi + 16]",
+        "mov r12, [rdi + 24]",
+        "mov rbp, [rdi + 32]",
+        "mov rbx, [rdi + 40]",
+        "mov r9,  [rdi + 48]",
+        "mov r8,  [rdi + 56]",
+        "mov r10, [rdi + 64]",
+        "mov rdx, [rdi + 72]",
+        "mov rsi, [rdi + 80]",
+        "mov rax, [rdi + 96]",
+        "xor rcx, rcx",
+        "xor r11, r11",
+        "mov rdi, [rdi + 88]",
+        "iretq",
+        cpu_ctrl = sym CPU_CONTROL,
+    );
 }
 
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
         "swapgs",
-        "mov gs:[8], rsp",         // Save Ring-3 user RSP
-        "mov rsp, gs:[0]",         // Switch to Ring-0 kernel syscall stack (16-byte aligned)
+        "mov gs:[8], rsp",          // Save Ring-3 user_rsp
+        "mov rsp, gs:[24]",         // rsp = active_frame_ptr (&mut SyscallFrame)
 
-        // Push 16 qwords (128 bytes) -> keeps RSP 16-byte aligned for C ABI call!
-        "push qword ptr gs:[8]",   // user_rsp
-        "push r11",                // user_rflags
-        "push rcx",                // user_rip
-        "push rax",                // syscall number / return value
-        "push rdi",
-        "push rsi",
-        "push rdx",
-        "push r10",
-        "push r8",
-        "push r9",
-        "push rbx",
-        "push rbp",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
+        "mov [rsp + 0],   r15",
+        "mov [rsp + 8],   r14",
+        "mov [rsp + 16],  r13",
+        "mov [rsp + 24],  r12",
+        "mov [rsp + 32],  rbp",
+        "mov [rsp + 40],  rbx",
+        "mov [rsp + 48],  r9",
+        "mov [rsp + 56],  r8",
+        "mov [rsp + 64],  r10",
+        "mov [rsp + 72],  rdx",
+        "mov [rsp + 80],  rsi",
+        "mov [rsp + 88],  rdi",
+        "mov [rsp + 96],  rax",
+        "mov [rsp + 104], rcx",     // user_rip saved by SYSCALL hardware
+        "mov [rsp + 112], r11",     // user_rflags saved by SYSCALL hardware
+        "mov rax, gs:[8]",
+        "mov [rsp + 120], rax",     // user_rsp
 
-        "mov rdi, rsp",
-        "call {dispatch}",
-
-        // dispatch returns 1 if process terminated, 0 to resume Ring 3
-        "test rax, rax",
-        "jnz 2f",
-
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbp",
-        "pop rbx",
-        "pop r9",
-        "pop r8",
-        "pop r10",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "pop rax",                 // Syscall return value for Ring 3
-        "pop rcx",                 // User RIP
-        "pop r11",                 // User RFLAGS
-        "pop rsp",                 // Restore User RSP
-        "swapgs",
-        "sysretq",
-
-        // Process exited cleanly via OS personality exit syscall
-        "2:",
-        "mov rax, [rsp + 96]",     // frame.rax = exit code (12 * 8 = 96)
-        "mov rsp, gs:[16]",        // Restore saved_kernel_rsp from enter_usermode
-        "swapgs",                  // Restore GS_BASE=0, KERNEL_GS_BASE=&CPU_CONTROL
+        // Return straight to Rust scheduler with TrapReason::Syscall (0)
+        "mov rsp, gs:[16]",         // Restore saved_kernel_rsp
+        "swapgs",                   // Restore GS_BASE=0, KERNEL_GS_BASE=&CPU_CONTROL
+        "xor eax, eax",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -143,70 +185,15 @@ unsafe extern "C" fn syscall_entry() {
         "pop rbx",
         "pop rbp",
         "ret",
-        dispatch = sym rust_syscall_dispatch,
-    );
-}
-
-extern "C" fn rust_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
-    if crate::personality::handle_syscall(frame) {
-        1
-    } else {
-        0
-    }
-}
-
-/// Drops CPU privilege from Ring 0 to Ring 3 at `(entry_rip, user_rsp)` via `iretq`.
-/// Returns the process exit code once the Ring-3 binary exits (or faults safely).
-pub fn enter_usermode(entry_rip: u64, user_rsp: u64) -> i64 {
-    unsafe { enter_usermode_raw(entry_rip, user_rsp) }
-}
-
-#[unsafe(naked)]
-unsafe extern "C" fn enter_usermode_raw(entry_rip: u64, user_rsp: u64) -> i64 {
-    core::arch::naked_asm!(
-        "push rbp",
-        "push rbx",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        "lea rax, [rip + {cpu_ctrl}]",
-        "mov [rax + 16], rsp",
-
-        // Construct hardware iretq frame for Ring 3
-        "push 0x1B",               // User SS (USER_DS = 0x18 | 3)
-        "push rsi",                // User RSP
-        "push 0x0002",             // User RFLAGS (bit 1 reserved, IF=0)
-        "push 0x23",               // User CS (USER_CS = 0x20 | 3)
-        "push rdi",                // User RIP
-
-        // Scrub all GPRs before entering Ring 3
-        "xor rax, rax",
-        "xor rbx, rbx",
-        "xor rcx, rcx",
-        "xor rdx, rdx",
-        "xor rsi, rsi",
-        "xor rdi, rdi",
-        "xor rbp, rbp",
-        "xor r8, r8",
-        "xor r9, r9",
-        "xor r10, r10",
-        "xor r11, r11",
-        "xor r12, r12",
-        "xor r13, r13",
-        "xor r14, r14",
-        "xor r15, r15",
-        "iretq",
-        cpu_ctrl = sym CPU_CONTROL,
     );
 }
 
 /// Called from IDT exception handler when Ring 3 faults (`#PF`/`#GP`/`#UD`).
-/// Unwinds cleanly back to `enter_usermode` without touching `swapgs`.
+/// Unwinds cleanly back to `run_to_trap` with `TrapReason::UserFault (1)` without touching `swapgs`.
 #[unsafe(naked)]
-pub unsafe extern "C" fn abort_usermode_from_fault(exit_code: i64) -> ! {
+pub unsafe extern "C" fn abort_to_scheduler() -> ! {
     core::arch::naked_asm!(
-        "mov rax, rdi",
+        "mov eax, 1",
         "lea rcx, [rip + {cpu_ctrl}]",
         "mov rsp, [rcx + 16]",
         "pop r15",

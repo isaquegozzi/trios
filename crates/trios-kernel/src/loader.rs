@@ -1,7 +1,5 @@
-use crate::arch::paging::{self, USER_SPACE_START, USER_STACK_TOP};
-use crate::arch::syscall;
-use crate::core_os::{begin_process, end_process, PersonalityKind};
-use crate::initfs::InitFile;
+use crate::arch::paging::{AddressSpace, PAGE_SIZE, USER_STACK_PAGES, USER_STACK_TOP};
+use crate::core_os::{self, PersonalityKind};
 use crate::kprintln;
 use trios_formats::{parse_binary, BinaryDetail, BinaryFormat, FormatError};
 
@@ -13,14 +11,14 @@ pub fn personality_for(format: BinaryFormat) -> PersonalityKind {
     }
 }
 
-pub fn inspect_binary(file: &InitFile) {
-    match parse_binary(file.bytes) {
+pub fn inspect_bytes(label: &str, bytes: &[u8]) {
+    match parse_binary(bytes) {
         Ok(parsed) => {
-            kprintln!("  Arquivo     : {} ({} bytes)", file.path, file.bytes.len());
+            kprintln!("  Arquivo     : {} ({} bytes)", label, bytes.len());
             kprintln!("  Formato     : {}", parsed.format.name());
             kprintln!("  Personalid. : {}", personality_for(parsed.format).name());
             kprintln!(
-                "  ImageBase   : {:#010x}   EntryPoint: {:#010x}",
+                "  ImageBase   : {:#012x}   EntryPoint: {:#012x}",
                 parsed.image_base, parsed.entry_point
             );
             match parsed.detail {
@@ -48,69 +46,121 @@ pub fn inspect_binary(file: &InitFile) {
                 let w = if seg.writable { 'W' } else { '-' };
                 let x = if seg.executable { 'X' } else { '-' };
                 kprintln!(
-                    "  Segmento #{} : vaddr={:#010x}  file_off={:#06x}  filesz={}B  memsz={}B  [{}{}{}]",
+                    "  Segmento #{} : vaddr={:#012x}  file_off={:#06x}  filesz={}B  memsz={}B  [{}{}{}]",
                     idx, seg.vaddr, seg.file_offset, seg.file_size, seg.mem_size, r, w, x
                 );
             }
         }
         Err(e) => {
-            kprintln!("  [ERRO] Falha ao analisar {}: {:?}", file.path, e);
+            kprintln!("  [ERRO] Falha ao analisar {}: {:?}", label, e);
         }
     }
 }
 
-pub fn execute_binary(file: &InitFile) -> Result<i64, FormatError> {
-    let parsed = parse_binary(file.bytes)?;
+/// Allocates a private CR3 `AddressSpace`, maps all segments with W^X/NX permissions,
+/// allocates a 64 KiB NX user stack, and enqueues the process into the TriOS scheduler.
+pub fn spawn_binary(label: &str, bytes: &[u8]) -> Result<u64, FormatError> {
+    let parsed = parse_binary(bytes)?;
     let personality = personality_for(parsed.format);
 
-    // Scrub user-space image window & stack before mapping the foreign binary
-    paging::clear_user_region(USER_SPACE_START, 0x0004_0000);
-    paging::clear_user_region(USER_STACK_TOP - 0x10000, 0x10000);
+    let mut aspace = AddressSpace::new().ok_or(FormatError::OutOfBounds)?;
+    let mut highest_end: u64 = 0x0040_0000;
 
-    // Map every segment declared by the ELF64 / PE32+ / Mach-O binary into Ring-3 memory
     for seg in parsed.segments() {
-        if !paging::validate_user_range(seg.vaddr, seg.mem_size) {
+        let file_slice = &bytes[seg.file_offset..seg.file_offset + seg.file_size];
+        if aspace
+            .map_and_copy_segment(seg.vaddr, file_slice, seg.mem_size, seg.writable, seg.executable)
+            .is_none()
+        {
+            aspace.destroy();
             return Err(FormatError::OutOfBounds);
         }
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                file.bytes.as_ptr().add(seg.file_offset),
-                seg.vaddr as *mut u8,
-                seg.file_size,
-            );
-            if seg.mem_size > seg.file_size {
-                core::ptr::write_bytes(
-                    (seg.vaddr as *mut u8).add(seg.file_size),
-                    0,
-                    seg.mem_size - seg.file_size,
-                );
-            }
+        let seg_end = seg.vaddr.saturating_add(seg.mem_size as u64);
+        if seg_end > highest_end {
+            highest_end = seg_end;
         }
     }
 
-    if !paging::validate_user_range(parsed.entry_point, 1) {
-        return Err(FormatError::OutOfBounds);
+    // Allocate 64 KiB private Ring-3 user stack (WRITABLE=true, EXECUTABLE=false -> NX stack!)
+    let stack_base = USER_STACK_TOP - (USER_STACK_PAGES as u64) * PAGE_SIZE;
+    for i in 0..USER_STACK_PAGES {
+        if aspace
+            .map_user_page(stack_base + (i as u64) * PAGE_SIZE, true, false)
+            .is_none()
+        {
+            aspace.destroy();
+            return Err(FormatError::OutOfBounds);
+        }
     }
 
-    let pid = begin_process(personality);
+    // Build initial stack & optional TLS/stack-canary page (fs:[0x28] for GCC -fstack-protector!)
+    let (user_rsp, fs_base) = if parsed.format == BinaryFormat::Elf64 {
+        let str_addr = USER_STACK_TOP - 64;
+        let name_bytes = label.as_bytes();
+        let copy_len = name_bytes.len().min(63);
+        let _ = aspace.write_user_bytes(str_addr, &name_bytes[..copy_len]);
+        let _ = aspace.write_user_bytes(str_addr + copy_len as u64, &[0]);
+
+        let sp = USER_STACK_TOP - 128;
+        let stack_words: [u64; 8] = [
+            1,        // argc = 1
+            str_addr, // argv[0]
+            0,        // argv[1] = NULL
+            0,        // envp[0] = NULL
+            6,        // AT_PAGESZ
+            4096,     // 4 KiB
+            0,        // AT_NULL
+            0,
+        ];
+        for (i, w) in stack_words.iter().enumerate() {
+            let _ = aspace.write_user_bytes(sp + (i as u64) * 8, &w.to_le_bytes());
+        }
+
+        // Default Thread Control Block (TCB) page for FS_BASE (self-pointer at +0, stack canary at +0x28)
+        let tls_vaddr = USER_STACK_TOP + PAGE_SIZE;
+        if aspace.map_user_page(tls_vaddr, true, false).is_none() {
+            aspace.destroy();
+            return Err(FormatError::OutOfBounds);
+        }
+        let _ = aspace.write_user_bytes(tls_vaddr, &tls_vaddr.to_le_bytes());
+        let canary: u64 = 0x7472_696F_735F_00A5;
+        let _ = aspace.write_user_bytes(tls_vaddr + 0x28, &canary.to_le_bytes());
+
+        (sp, tls_vaddr)
+    } else {
+        (USER_STACK_TOP - 16, 0)
+    };
+
+    let brk_base = (highest_end + PAGE_SIZE - 1) & !0xFFF;
+    let cr3 = aspace.pml4_phys;
+    let pages = aspace.mapped_user_pages;
+
+    let Some(pid) = core_os::spawn_process(
+        label,
+        personality,
+        aspace,
+        parsed.entry_point,
+        user_rsp,
+        brk_base,
+        fs_base,
+    ) else {
+        return Err(FormatError::TooManySegments);
+    };
+
     kprintln!(
-        "\x1b[1m>>> [LOADER]\x1b[0m {} | PID={} | {} | entry={:#010x} -> entrando em \x1b[1;33mRing 3\x1b[0m",
+        "\x1b[1m>>> [SPAWN ]\x1b[0m {} | PID={} | {} | CR3={:#010x} | entry={:#012x} | paginas={}",
         personality.tag(),
         pid,
-        file.path,
-        parsed.entry_point
+        label,
+        cr3,
+        parsed.entry_point,
+        pages
     );
+    Ok(pid)
+}
 
-    // Real hardware CPL=0 -> CPL=3 transition via iretq; traps back via SYSCALL/IDT!
-    let exit_code = syscall::enter_usermode(parsed.entry_point, USER_STACK_TOP);
-    let (_, syscalls) = end_process();
-
-    kprintln!(
-        "\x1b[1m<<< [KERNEL]\x1b[0m {} | PID={} finalizado | exit_code={} | syscalls_traduzidas={}",
-        personality.tag(),
-        pid,
-        exit_code,
-        syscalls
-    );
-    Ok(exit_code)
+/// Spawns a single binary in its own CR3 address space and runs the scheduler until exit.
+pub fn execute_single(label: &str, bytes: &[u8]) -> Result<i64, FormatError> {
+    spawn_binary(label, bytes)?;
+    Ok(core_os::run_scheduler())
 }

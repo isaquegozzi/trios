@@ -1,4 +1,4 @@
-use crate::arch::{gdt, power, syscall};
+use crate::arch::{gdt, power, serial, syscall};
 use crate::kprintln;
 use core::mem::size_of;
 
@@ -87,14 +87,6 @@ isr_no_err!(isr_generic, 255);
 
 #[unsafe(naked)]
 unsafe extern "C" fn isr_common() {
-    // Stack at entry (6 qwords -> 16-byte aligned):
-    //   [rsp + 0]  = error_code (or dummy 0)
-    //   [rsp + 8]  = rip
-    //   [rsp + 16] = cs
-    //   [rsp + 24] = rflags
-    //   [rsp + 32] = rsp
-    //   [rsp + 40] = ss
-    // rdi already holds vector number.
     core::arch::naked_asm!(
         "mov rsi, [rsp + 0]",   // error_code
         "mov rdx, [rsp + 8]",   // rip
@@ -126,45 +118,53 @@ extern "C" fn rust_exception_handler(
     };
 
     if from_ring3 {
-        kprintln!();
+        serial::ensure_newline();
         kprintln!(
             "\x1b[1;31m[KERNEL/MMU] Violacao de hardware capturada no Ring 3: {}\x1b[0m",
             exc_name
         );
         kprintln!(
             "             RIP={:#010x}  CS={:#04x} (CPL=3)  ERR={:#x}  CR2={:#010x}",
-            rip,
-            cs,
-            error_code,
-            cr2
+            rip, cs, error_code, cr2
         );
         if vector == 14 {
-            let present = if (error_code & 1) != 0 { "PROTECTION_VIOLATION" } else { "NON_PRESENT_PAGE" };
-            let access = if (error_code & 2) != 0 { "WRITE" } else { "READ" };
-            let mode = if (error_code & 4) != 0 { "USER(Ring3)" } else { "SUPERVISOR" };
+            let present = if (error_code & 1) != 0 {
+                "PROTECTION_VIOLATION"
+            } else {
+                "NON_PRESENT_PAGE"
+            };
+            let access = if (error_code & 16) != 0 {
+                "EXEC_NX"
+            } else if (error_code & 2) != 0 {
+                "WRITE"
+            } else {
+                "READ"
+            };
+            let mode = if (error_code & 4) != 0 {
+                "USER(Ring3)"
+            } else {
+                "SUPERVISOR"
+            };
             kprintln!(
-                "             Causa: {} | {} | {} -> Memoria do Kernel protegida!",
-                mode,
-                access,
-                present
+                "             Causa: {} | {} | {} -> Memoria protegida!",
+                mode, access, present
             );
         }
         kprintln!(
-            "\x1b[1;33m[KERNEL/MMU] Processo encerrado com seguranca (SIGSEGV / -11). Kernel intacto!\x1b[0m"
+            "\x1b[1;33m[KERNEL/MMU] Processo encerrado com seguranca (SIGSEGV / -11). Demais processos e kernel intactos!\x1b[0m"
         );
         unsafe {
-            syscall::abort_usermode_from_fault(-11);
+            syscall::abort_to_scheduler();
         }
     } else {
-        kprintln!();
-        kprintln!("\x1b[1;41m[KERNEL PANIC] Excecao fatal em Ring 0: {}\x1b[0m", exc_name);
+        serial::ensure_newline();
+        kprintln!(
+            "\x1b[1;41m[KERNEL PANIC] Excecao fatal em Ring 0: {}\x1b[0m",
+            exc_name
+        );
         kprintln!(
             "  VEC={} RIP={:#018x} CS={:#x} ERR={:#x} CR2={:#018x}",
-            vector,
-            rip,
-            cs,
-            error_code,
-            cr2
+            vector, rip, cs, error_code, cr2
         );
         power::shutdown(2);
     }
@@ -177,7 +177,7 @@ pub fn init() {
         }
         IDT.0[0].set_handler(isr_de as *const () as u64, 0);
         IDT.0[6].set_handler(isr_ud as *const () as u64, 0);
-        IDT.0[8].set_handler(isr_df as *const () as u64, 1); // Dedicated IST1 stack!
+        IDT.0[8].set_handler(isr_df as *const () as u64, 1);
         IDT.0[13].set_handler(isr_gp as *const () as u64, 0);
         IDT.0[14].set_handler(isr_pf as *const () as u64, 0);
 

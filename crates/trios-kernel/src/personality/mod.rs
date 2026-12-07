@@ -2,42 +2,53 @@ pub mod darwin;
 pub mod linux;
 pub mod windows;
 
-use crate::arch::paging;
-use crate::arch::syscall::SyscallFrame;
-use crate::core_os::{with_kernel, PersonalityKind};
+use crate::core_os::{current_addr_space, with_kernel, PersonalityKind, SyscallAction};
 
-/// Central Ring-0 syscall dispatcher.
-/// Routes the hardware `SYSCALL` trap to the active process's OS Personality translator.
-/// Returns `true` if the process requested termination (with exit code stored in `frame.rax`).
-pub fn handle_syscall(frame: &mut SyscallFrame) -> bool {
+/// Central Ring-0 syscall dispatcher for the active process slot.
+pub fn handle_syscall(slot: usize) -> SyscallAction {
     let (personality, trace) = with_kernel(|k| {
-        if let Some(p) = k.current.as_mut() {
-            p.syscalls += 1;
-            (p.personality, k.trace_syscalls)
-        } else {
-            (PersonalityKind::Linux, k.trace_syscalls)
-        }
+        k.procs[slot].syscalls += 1;
+        (k.procs[slot].personality, k.trace_syscalls)
     });
 
     match personality {
-        PersonalityKind::Linux => linux::handle(frame, trace),
-        PersonalityKind::WindowsNt => windows::handle(frame, trace),
-        PersonalityKind::Darwin => darwin::handle(frame, trace),
+        PersonalityKind::Linux => linux::handle(slot, trace),
+        PersonalityKind::WindowsNt => windows::handle(slot, trace),
+        PersonalityKind::Darwin => darwin::handle(slot, trace),
     }
 }
 
-/// Safely reads an immutable user-space slice after verifying Ring-3 bounds.
+/// Validates and borrows an immutable Ring-3 user slice via active CR3 page-table walk.
 pub unsafe fn user_slice<'a>(ptr: u64, len: usize) -> Option<&'a [u8]> {
-    if !paging::validate_user_range(ptr, len) {
+    let aspace = current_addr_space()?;
+    if !aspace.validate_user_range(ptr, len, false) {
         return None;
     }
     Some(core::slice::from_raw_parts(ptr as *const u8, len))
 }
 
-/// Safely acquires a mutable user-space slice after verifying Ring-3 bounds.
+/// Validates and borrows a mutable Ring-3 user slice (checks WRITABLE bit in active CR3!).
 pub unsafe fn user_slice_mut<'a>(ptr: u64, len: usize) -> Option<&'a mut [u8]> {
-    if !paging::validate_user_range(ptr, len) {
+    let aspace = current_addr_space()?;
+    if !aspace.validate_user_range(ptr, len, true) {
         return None;
     }
     Some(core::slice::from_raw_parts_mut(ptr as *mut u8, len))
+}
+
+/// Safely reads a NUL-terminated UTF-8 path string from Ring-3 memory (up to `max_len` bytes).
+pub unsafe fn read_user_cstr<'a>(ptr: u64, buf: &'a mut [u8]) -> Option<&'a str> {
+    let aspace = current_addr_space()?;
+    for (i, slot) in buf.iter_mut().enumerate() {
+        let addr = ptr.checked_add(i as u64)?;
+        if !aspace.validate_user_range(addr, 1, false) {
+            return None;
+        }
+        let b = *(addr as *const u8);
+        if b == 0 {
+            return core::str::from_utf8(&buf[..i]).ok();
+        }
+        *slot = b;
+    }
+    None
 }

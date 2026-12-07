@@ -3,6 +3,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod boot;
 pub mod elf64;
 pub mod macho64;
 pub mod pe32plus;

@@ -1,5 +1,6 @@
 /target/
 /crates/trios-kernel/target/
+/examples/*.elf
 **/*.rs.bk
 *.swp
 .DS_Store
